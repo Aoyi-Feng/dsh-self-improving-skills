@@ -52,7 +52,7 @@ export function guidanceText({ root, standardsPath = STANDARDS_PATH, interval = 
     `- Skills live in ${root}/<skill-name>/SKILL.md, with optional references/, templates/, scripts/, and assets/. SKILL.md starts with YAML frontmatter containing name and description; keep SKILL.md under 100,000 characters and move long detail into references/.`,
     '- Use memory for durable facts (who the user is, environment, configuration); use skill_manage for procedures, pitfalls, and task-specific know-how.',
     `- Create a skill with skill_manage(action="create", name="...", content="<full SKILL.md>"). Before writing a new skill, read the authoring standards: ${standardsPath}`,
-    `- Automatic skill review: after a completed turn that ran ${interval} tool-calling steps without a skill_manage call, DSH launches a background skill-review fork (Hermes-style) that can update the skill library, with read-before-write guards. It does not ask you mid-turn; keep recording lessons with skill_manage during the task.`,
+    `- Automatic skill review: after a completed turn that ran ${interval} tool-calling steps without a skill_manage call, DSH launches a background skill-review child with a compressed conversation snapshot (Hermes-style) that can update the skill library, with read-before-write guards. It does not ask you mid-turn; keep recording lessons with skill_manage during the task.`,
     '- In that background review, only skill, skill_manage, read, grep, and glob are allowed; existing skill files must be read in the review before they are overwritten or removed, and delete is refused.',
   ].join('\n');
 }

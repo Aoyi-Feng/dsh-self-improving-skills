@@ -1,6 +1,6 @@
 {
   "name": "dsh-self-improving-skills",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Self-improving skills for DeepSeek Harness: a guarded skill_manage tool, skill-first prompt guidance, and Hermes-parity background skill review with enforced read-before-write and skills-only tooling.",
   "type": "module",
   "main": "./src/index.js",

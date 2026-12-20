@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { SkillStore, SkillError, parseYamlSubset, validateSkillContent } from '../src/skills.js';
 import { apply, guidanceText, SECTION_NAME, SECTION_ORDER } from '../src/index.js';
 import { SkillReviewEnforcer, createReviewMessage, reviewPrompt } from '../src/enforce.js';
-import { SkillReviewHarness, REVIEW_TOOL_WHITELIST } from '../src/review.js';
+import { SkillReviewHarness, REVIEW_TOOL_WHITELIST, digestConversation } from '../src/review.js';
 import { createSkillManageTool } from '../src/tool.js';
 import { SkillHistory } from '../src/history.js';
 import { createHistoryRoute, HISTORY_ROUTE } from '../src/history-route.js';
@@ -352,14 +352,14 @@ test('enforcer counts tool-call steps and consumes once on completed turn', () =
   assert.equal(enforcer.consume(session), false);
 });
 
-test('apply wires the background review fork at completed turn end', async () => {
+test('apply wires the background review child at completed turn end', async () => {
   const root = await mkdtemp(join(tmpdir(), 'skill-enforce-'));
   const listeners = {};
   const tools = [];
   const activations = [];
   const services = {
     subagents: {
-      getProvider(name) { return name === 'fork' ? { name } : undefined; },
+      getProvider(name) { return name === 'spawn' ? { name } : undefined; },
       async startActivation(spec) {
         activations.push(spec);
         return { childId: spec.childId, result: Promise.resolve({ text: 'nothing' }), dispose: async () => {} };
@@ -381,7 +381,16 @@ test('apply wires the background review fork at completed turn end', async () =>
   assert.ok(Array.isArray(listeners['session/event']) && listeners['session/event'].length >= 1);
   assert.equal(listeners['agent/turn-stopping'], undefined);
 
-  const session = { id: 'parent-session', header: {} };
+  const session = {
+    id: 'parent-session',
+    header: {},
+    deriveMessages() {
+      return [
+        { role: 'user', content: [{ type: 'text', text: 'Please back up my notes.' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Done. I learned to verify the archive.' }] },
+      ];
+    },
+  };
   const agent = { session, ctx: { inject() {} }, header: {}, steer() { throw new Error('must not steer'); } };
   for (const fn of listeners['agent/created'] ?? []) fn({ agent });
   const emit = (ev) => { for (const fn of listeners['session/event']) fn(session, ev); };
@@ -389,10 +398,12 @@ test('apply wires the background review fork at completed turn end', async () =>
   emit({ type: 'tool/call', data: { turn: 1, step: 2, name: 'bash' } });
   emit({ type: 'turn/end', data: { turn: 1, reason: 'completed' } });
   assert.equal(activations.length, 1);
-  assert.equal(activations[0].provider, 'fork');
+  assert.equal(activations[0].provider, 'spawn');
   assert.equal(activations[0].delivery, 'caller');
   assert.equal(activations[0].parent, agent);
   assert.match(activations[0].prompt[0].text, /^Review the conversation above/);
+  assert.match(activations[0].prompt[0].text, /## Conversation snapshot \(compressed\)/);
+  assert.match(activations[0].prompt[0].text, /Please back up my notes\./);
   await new Promise((resolve) => setImmediate(resolve));
 
   // A child session (subagent) is not forced, and aborted turns are not reviewed.
@@ -407,6 +418,30 @@ test('apply wires the background review fork at completed turn end', async () =>
   emit({ type: 'tool/call', data: { turn: 2, step: 2, name: 'read' } });
   emit({ type: 'turn/end', data: { turn: 2, reason: 'aborted' } });
   assert.equal(activations.length, 1);
+});
+
+test('digestConversation compresses old messages and keeps the recent tail', () => {
+  const messages = [];
+  for (let i = 0; i < 40; i += 1) {
+    messages.push({ role: 'user', content: [{ type: 'text', text: `old user message ${i} ` + 'x'.repeat(300) }] });
+  }
+  messages.push({
+    role: 'assistant',
+    content: [
+      { type: 'text', text: 'recent assistant answer' },
+      { type: 'tool-call', id: 'c1', name: 'skill_manage', arguments: JSON.stringify({ action: 'patch', name: 'demo-skill' }) },
+    ],
+  });
+  messages.push({ role: 'tool', content: [{ type: 'text', text: 'patched ok' }] });
+  const digest = digestConversation(messages, { tail: 3, olderLineChars: 80, tailMessageChars: 300, maxChars: 20000 });
+  assert.match(digest, /## Conversation snapshot \(compressed\)/);
+  assert.match(digest, /Earlier messages \(39 compressed\)/);
+  assert.match(digest, /skill_manage\(action=patch, name=demo-skill\)/);
+  assert.match(digest, /recent assistant answer/);
+  assert.match(digest, /patched ok/);
+  assert.ok(digest.length <= 20000);
+  const capped = digestConversation(messages, { tail: 3, maxChars: 600 });
+  assert.ok(capped.length <= 600);
 });
 
 test('background review enforces tool whitelist and read-before-write', async () => {

@@ -7,7 +7,7 @@ Incremental Hermes-parity self-improving skills for DeepSeek Harness. It leaves 
 - **Curator state** — `.usage.json` sidecar tracks provenance (`created_by`: foreground creates are `learn`, background-review creates are `agent`), usage/view/patch counts, category, pinned, and locked; `.archive/` makes background-review deletes recoverable.
 - **Skill-first guidance** — a fixed system-prompt section (order 9600) telling the model to record procedures, pitfalls, and user preferences with `skill_manage` when it learns them.
 - **Authoring standards** — `references/authoring-standards.md` for DSH tool names and layout.
-- **Hermes-parity background skill review** — after a completed turn with `nudgeInterval` tool-calling steps since the last `skill_manage` call (default 10), spawn a forked subagent session that reviews the conversation and updates the skill library. The fork shares the completed transcript, not the parent's live turn; it runs in the background with caller-only delivery, a strict tool whitelist, read-before-write, and scripts-only read access.
+- **Hermes-parity background skill review** — after a completed turn with `nudgeInterval` tool-calling steps since the last `skill_manage` call (default 10), spawn an isolated review child seeded with a compressed snapshot of the completed conversation (older turns one line each, recent 24 messages kept in detail) and update the skill library. The child does not inherit the raw transcript, so long sessions don't hit the context window limit; it runs in the background with caller-only delivery, a strict tool whitelist, read-before-write, and scripts-only read access.
 
 ## Install
 
@@ -45,7 +45,7 @@ All operations are atomic: any failure rolls back every touched skill directory 
 - Existing skills are never migrated or rewritten; guards only inspect lines added or changed by the tool.
 - Curator guards: `locked` blocks edit/patch/write_file/remove_file/delete/create? (create is exempt); corrupt `.usage.json` fails closed for lock checks. `pinned`/essential blocks delete while edits remain allowed. Background review may only delete/archive curator-managed (`created_by: "agent"`) skills with `absorbed_into=<umbrella>`; non-curator-managed, pinned, or locked targets are refused.
 - Background review: only `skill`, `skill_manage`, `read`, `grep`, and `glob` are allowed; existing targets require read-before-write in the review turn (`skill(name)` for SKILL.md, `read(file_path=...)` for supporting files); non-whitelisted calls are denied at dispatch while the full tool schema is retained for cache parity.
-- Automatic review: `skill_manage` calls reset the step counter; a completed turn crossing the interval triggers at most one review fork; aborted turns do not trigger it.
+- Automatic review: `skill_manage` calls reset the step counter; a completed turn crossing the interval triggers at most one review child with a compressed conversation snapshot; aborted turns do not trigger it.
 
 ## Curator CLI
 
