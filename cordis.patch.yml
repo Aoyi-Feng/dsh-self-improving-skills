@@ -1,0 +1,15 @@
+# dsh-self-improving-skills: mount the host half — the `skill_manage` tool and the
+# skill-first guidance section it adds to each new chat's system prompt.
+#
+# `name` MUST be the package name: the loader imports this exact specifier.
+#
+# Config (all optional, set on this row):
+#   dir             skills root (default ~/.dsh/skills)
+#   maxSkillChars   SKILL.md character limit (default 100000, hard rule)
+#   maxDescription  description character limit (default 500)
+#   maxFileBytes    supporting file byte limit (default 1048576)
+#   home            personal home path rejected inside skill files
+#   guidance        false to register the tool without the prompt section
+- insert:
+    - id: dsh-self-improving-skills
+      name: 'dsh-self-improving-skills'

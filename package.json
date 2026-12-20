@@ -1,0 +1,40 @@
+{
+  "name": "dsh-self-improving-skills",
+  "version": "0.1.0",
+  "description": "Self-improving skills for DeepSeek Harness: a skill_manage tool that writes guarded, atomic skills into ~/.dsh/skills/ plus skill-first guidance in the system prompt.",
+  "type": "module",
+  "main": "./src/index.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "references",
+    "cordis.patch.yml",
+    "dsh.plugin.json",
+    "README.md",
+    "package.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "skills",
+    "hermes"
+  ],
+  "license": "MIT",
+  "author": "LeoFeng"
+}
