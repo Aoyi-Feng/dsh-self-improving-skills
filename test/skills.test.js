@@ -9,9 +9,6 @@ import { SkillReviewEnforcer, createReviewMessage, reviewPrompt } from '../src/e
 import {
   SkillReviewHarness,
   REVIEW_TOOL_WHITELIST,
-  digestConversation,
-  formatBillionContextBlocks,
-  loadBillionContextDigest,
 } from '../src/review.js';
 import { createSkillManageTool } from '../src/tool.js';
 import { SkillHistory } from '../src/history.js';
@@ -365,7 +362,7 @@ test('apply wires the background review child at completed turn end', async () =
   const activations = [];
   const services = {
     subagents: {
-      getProvider(name) { return name === 'spawn' ? { name } : undefined; },
+      getProvider(name) { return name === 'fork' ? { name } : undefined; },
       async startActivation(spec) {
         activations.push(spec);
         return { childId: spec.childId, result: Promise.resolve({ text: 'nothing' }), dispose: async () => {} };
@@ -391,10 +388,7 @@ test('apply wires the background review child at completed turn end', async () =
     id: 'parent-session',
     header: {},
     deriveMessages() {
-      return [
-        { role: 'user', content: [{ type: 'text', text: 'Please back up my notes.' }] },
-        { role: 'assistant', content: [{ type: 'text', text: 'Done. I learned to verify the archive.' }] },
-      ];
+      throw new Error('fork review must not serialize parent messages');
     },
   };
   const agent = { session, ctx: { inject() {} }, header: {}, steer() { throw new Error('must not steer'); } };
@@ -404,12 +398,11 @@ test('apply wires the background review child at completed turn end', async () =
   emit({ type: 'tool/call', data: { turn: 1, step: 2, name: 'bash' } });
   emit({ type: 'turn/end', data: { turn: 1, reason: 'completed' } });
   assert.equal(activations.length, 1);
-  assert.equal(activations[0].provider, 'spawn');
+  assert.equal(activations[0].provider, 'fork');
   assert.equal(activations[0].delivery, 'caller');
   assert.equal(activations[0].parent, agent);
   assert.match(activations[0].prompt[0].text, /^Review the conversation above/);
-  assert.match(activations[0].prompt[0].text, /## Conversation snapshot \(compressed\)/);
-  assert.match(activations[0].prompt[0].text, /Please back up my notes\./);
+  assert.doesNotMatch(activations[0].prompt[0].text, /Conversation snapshot/);
   await new Promise((resolve) => setImmediate(resolve));
 
   // A child session (subagent) is not forced, and aborted turns are not reviewed.
@@ -424,30 +417,6 @@ test('apply wires the background review child at completed turn end', async () =
   emit({ type: 'tool/call', data: { turn: 2, step: 2, name: 'read' } });
   emit({ type: 'turn/end', data: { turn: 2, reason: 'aborted' } });
   assert.equal(activations.length, 1);
-});
-
-test('digestConversation compresses old messages and keeps the recent tail', () => {
-  const messages = [];
-  for (let i = 0; i < 40; i += 1) {
-    messages.push({ role: 'user', content: [{ type: 'text', text: `old user message ${i} ` + 'x'.repeat(300) }] });
-  }
-  messages.push({
-    role: 'assistant',
-    content: [
-      { type: 'text', text: 'recent assistant answer' },
-      { type: 'tool-call', id: 'c1', name: 'skill_manage', arguments: JSON.stringify({ action: 'patch', name: 'demo-skill' }) },
-    ],
-  });
-  messages.push({ role: 'tool', content: [{ type: 'text', text: 'patched ok' }] });
-  const digest = digestConversation(messages, { tail: 3, olderLineChars: 80, tailMessageChars: 300, maxChars: 20000 });
-  assert.match(digest, /## Conversation snapshot \(compressed\)/);
-  assert.match(digest, /Earlier messages \(39 compressed\)/);
-  assert.match(digest, /skill_manage\(action=patch, name=demo-skill\)/);
-  assert.match(digest, /recent assistant answer/);
-  assert.match(digest, /patched ok/);
-  assert.ok(digest.length <= 20000);
-  const capped = digestConversation(messages, { tail: 3, maxChars: 600 });
-  assert.ok(capped.length <= 600);
 });
 
 test('background review enforces tool whitelist and read-before-write', async () => {
@@ -692,66 +661,13 @@ test('atomic batch rolls back on failure and enforces limits', async () => {
   );
 });
 
-test('formatBillionContextBlocks keeps newest blocks within budget', () => {
-  const blocks = [
-    { blockId: 'b1', topic: 'old topic', summary: 'old summary '.repeat(20) },
-    { blockId: 'b2', topic: 'new topic', summary: 'new summary' },
-  ];
-  const full = formatBillionContextBlocks(blocks);
-  assert.match(full, /billion-context compressed/);
-  assert.match(full, /\[b1\] old topic/);
-  assert.match(full, /\[b2\] new topic/);
-  assert.ok(full.indexOf('[b1]') < full.indexOf('[b2]'));
-  const small = formatBillionContextBlocks(blocks, { maxChars: 400 });
-  assert.match(small, /\[b2\] new topic/);
-  assert.match(small, /omitted/);
-});
-
-test('loadBillionContextDigest reads persisted blocks and falls back when absent', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'skill-bc-'));
-  const dbPath = join(root, 'index.db');
-  const { DatabaseSync } = await import('node:sqlite');
-  const db = new DatabaseSync(dbPath);
-  db.exec(`CREATE TABLE blocks (
-    block_id TEXT, session_id TEXT, ord INTEGER, active INTEGER, payload_json TEXT
-  )`);
-  const insert = db.prepare('INSERT INTO blocks VALUES (?, ?, ?, ?, ?)');
-  insert.run('b1', 'abc', 1, 1, JSON.stringify({ blockId: 'b1', topic: 'first', summary: 'first summary' }));
-  insert.run('b2', 'abc', 2, 1, JSON.stringify({ blockId: 'b2', topic: 'second', summary: 'second summary' }));
-  insert.run('b3', 'abc', 3, 0, JSON.stringify({ blockId: 'b3', topic: 'inactive', summary: 'hidden summary' }));
-  db.close();
-
-  const digest = loadBillionContextDigest('session-abc', { dbPath });
-  assert.match(digest, /billion-context compressed/);
-  assert.match(digest, /first summary/);
-  assert.match(digest, /second summary/);
-  assert.doesNotMatch(digest, /hidden summary/);
-  assert.equal(loadBillionContextDigest('session-missing', { dbPath }), '');
-  assert.equal(loadBillionContextDigest('session-abc', { dbPath: join(root, 'nope.db') }), '');
-});
-
-test('background review uses billion-context blocks when available', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'skill-bc-review-'));
-  const { mkdir: mk } = await import('node:fs/promises');
-  const dbDir = join(root, '.local', 'share', 'billion-context', 'sessions');
-  await mk(dbDir, { recursive: true });
-  const dbPath = join(dbDir, 'index.db');
-  const { DatabaseSync } = await import('node:sqlite');
-  const db = new DatabaseSync(dbPath);
-  db.exec(`CREATE TABLE blocks (
-    block_id TEXT, session_id TEXT, ord INTEGER, active INTEGER, payload_json TEXT
-  )`);
-  db.prepare('INSERT INTO blocks VALUES (?, ?, ?, ?, ?)').run(
-    'b7', 'parent-bc', 1, 1,
-    JSON.stringify({ blockId: 'b7', topic: 'BC TOPIC', summary: 'BC PERSISTED SUMMARY' }),
-  );
-  db.close();
-
+test('background review forks when available and skips without a fork provider', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'skill-fork-'));
   const listeners = {};
   const activations = [];
   const services = {
     subagents: {
-      getProvider(name) { return name === 'spawn' ? { name } : undefined; },
+      getProvider(name) { return name === 'fork' ? { name } : undefined; },
       async startActivation(spec) {
         activations.push(spec);
         return { childId: spec.childId, result: Promise.resolve({ text: 'nothing' }), dispose: async () => {} };
@@ -770,16 +686,7 @@ test('background review uses billion-context blocks when available', async () =>
     { dir: join(root, 'skills'), home: root, historyPath: join(root, '.history.jsonl'), nudgeInterval: 1 },
     { defineTool: (tool) => tool },
   );
-  const session = {
-    id: 'session-parent-bc',
-    header: {},
-    deriveMessages() {
-      return [
-        { role: 'user', content: [{ type: 'text', text: 'recent user message' }] },
-        { role: 'assistant', content: [{ type: 'text', text: 'recent assistant message' }] },
-      ];
-    },
-  };
+  const session = { id: 'session-parent-fork', header: {} };
   const agent = { session, ctx: { inject() {} }, header: {} };
   for (const fn of listeners['agent/created'] ?? []) fn({ agent });
   for (const fn of listeners['session/event']) {
@@ -787,10 +694,7 @@ test('background review uses billion-context blocks when available', async () =>
     fn(session, { type: 'turn/end', data: { turn: 1, reason: 'completed' } });
   }
   assert.equal(activations.length, 1);
-  const prompt = activations[0].prompt[0].text;
-  assert.match(prompt, /## Conversation snapshot \(billion-context compressed\)/);
-  assert.match(prompt, /BC PERSISTED SUMMARY/);
-  assert.match(prompt, /## Recent messages \(not yet compressed\)/);
-  assert.match(prompt, /recent user message/);
+  assert.equal(activations[0].provider, 'fork');
+  assert.match(activations[0].prompt[0].text, /^Review the conversation above/);
   await new Promise((resolve) => setImmediate(resolve));
 });
