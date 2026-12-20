@@ -1,6 +1,6 @@
 {
   "id": "dsh-self-improving-skills",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "main": "./src/index.js",
   "description": "Self-improving skills for DeepSeek Harness: a skill_manage tool that writes guarded, atomic skills into ~/.dsh/skills/ plus skill-first guidance in the system prompt.",
   "engines": {

@@ -10,6 +10,8 @@
 #   maxFileBytes    supporting file byte limit (default 1048576)
 #   home            personal home path rejected inside skill files
 #   guidance        false to register the tool without the prompt section
+#   nudgeInterval   tool-calling steps between forced skill reviews (default 10; 0 off)
+#   enforce         false to disable the forced post-cadence skill review (default true)
 - insert:
     - id: dsh-self-improving-skills
       name: 'dsh-self-improving-skills'

@@ -11,6 +11,9 @@
 //   maxDescription  description character limit (default 500)
 //   maxFileBytes    supporting file byte limit (default 1048576)
 //   home            personal home path rejected inside skill files (default homedir)
+//   historyPath     skill-change audit trail (default ~/.dsh/self-improving-skills/history.jsonl)
+//   nudgeInterval   tool-calling steps between forced skill reviews (default 10; 0 disables)
+//   enforce         false to disable the forced post-cadence skill review (default true)
 
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -18,6 +21,11 @@ import { fileURLToPath } from 'node:url';
 import { SkillStore } from './skills.js';
 import { createSkillManageTool, SKILL_MANAGE_TOOL } from './tool.js';
 import { loadDefineTool } from './dsh-tools.js';
+import { SkillHistory } from './history.js';
+import { createHistoryRoute } from './history-route.js';
+import { SkillReviewEnforcer, DEFAULT_NUDGE_INTERVAL } from './enforce.js';
+import { SkillReviewHarness } from './review.js';
+import { SkillCurator } from './curator.js';
 
 export const name = 'dsh-self-improving-skills';
 
@@ -33,7 +41,7 @@ function isTopLevel(agent) {
   return !header || (!header.parentSession && header.origin !== 'subagent');
 }
 
-export function guidanceText({ root, standardsPath = STANDARDS_PATH }) {
+export function guidanceText({ root, standardsPath = STANDARDS_PATH, interval = DEFAULT_NUDGE_INTERVAL }) {
   return [
     '## Skills: record what you learn',
     '',
@@ -44,6 +52,8 @@ export function guidanceText({ root, standardsPath = STANDARDS_PATH }) {
     `- Skills live in ${root}/<skill-name>/SKILL.md, with optional references/, templates/, scripts/, and assets/. SKILL.md starts with YAML frontmatter containing name and description; keep SKILL.md under 100,000 characters and move long detail into references/.`,
     '- Use memory for durable facts (who the user is, environment, configuration); use skill_manage for procedures, pitfalls, and task-specific know-how.',
     `- Create a skill with skill_manage(action="create", name="...", content="<full SKILL.md>"). Before writing a new skill, read the authoring standards: ${standardsPath}`,
+    `- Automatic skill review: after a completed turn that ran ${interval} tool-calling steps without a skill_manage call, DSH launches a background skill-review fork (Hermes-style) that can update the skill library, with read-before-write guards. It does not ask you mid-turn; keep recording lessons with skill_manage during the task.`,
+    '- In that background review, only skill, skill_manage, read, grep, and glob are allowed; existing skill files must be read in the review before they are overwritten or removed, and delete is refused.',
   ].join('\n');
 }
 
@@ -55,23 +65,91 @@ export function guidanceText({ root, standardsPath = STANDARDS_PATH }) {
 export async function apply(ctx, config = {}, deps = {}) {
   const home = config.home || homedir();
   const root = config.dir || join(home, '.dsh', 'skills');
+  const historyPath = config.historyPath || join(home, '.dsh', 'self-improving-skills', 'history.jsonl');
   const limits = {
     maxSkillChars: config.maxSkillChars ?? 100_000,
     maxDescription: config.maxDescription ?? 500,
     maxFileBytes: config.maxFileBytes ?? 1_048_576,
   };
+  const curator = config.curator === false ? null : new SkillCurator({
+    root,
+    archiveDir: config.archiveDir || join(root, '.archive'),
+    essentialSkills: config.essentialSkills || [],
+    logger: ctx.logger,
+  });
+  if (curator) await curator.init();
   const store = new SkillStore({
     root,
     maxSkillChars: limits.maxSkillChars,
     maxDescription: limits.maxDescription,
     maxFileBytes: limits.maxFileBytes,
     home,
+    curator,
   });
   await store.init();
 
   const displayRoot = root.startsWith(`${home}/`) ? `~${root.slice(home.length)}` : root;
+  const history = new SkillHistory({ filePath: historyPath });
   const disposers = [];
   const tooling = { ok: false, error: null, tools: [] };
+
+  const serve = (serviceName) => {
+    try {
+      return ctx.get?.(serviceName) ?? ctx[serviceName];
+    } catch {
+      return undefined;
+    }
+  };
+
+  const nudgeInterval = config.nudgeInterval ?? DEFAULT_NUDGE_INTERVAL;
+  const reviewHarness = new SkillReviewHarness({
+    store,
+    getService: serve,
+    home,
+    interval: nudgeInterval,
+    standardsPath: STANDARDS_PATH,
+    logger: ctx.logger,
+  });
+
+  // Usage telemetry: every skill load bumps the view/use clock in the sidecar.
+  ctx.on?.('session/event', (session, event) => {
+    if (!curator || event?.type !== 'tool/call') return;
+    const data = event.data ?? {};
+    if (data.name !== 'skill') return;
+    let skillName = null;
+    try {
+      const parsed = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : data.arguments;
+      skillName = parsed?.name ?? null;
+    } catch { /* ignore malformed arguments */ }
+    if (typeof skillName === 'string' && skillName) {
+      void curator.recordView(skillName).catch(() => {});
+    }
+  });
+
+  const recordChange = async ({ args, result, exec }) => {
+    const session = exec?.agent?.session;
+    const header = session?.header;
+    const sessionId = session?.id ?? header?.id ?? exec?.sessionId ?? null;
+    let sessionTitle = null;
+    try {
+      const titles = serve('sessionTitle');
+      sessionTitle = titles?.get?.(session)?.title ?? null;
+    } catch {
+      // The title is decoration for the panel; never block an audit entry on it.
+    }
+    await history.record({
+      sessionId: sessionId == null ? null : String(sessionId),
+      sessionTitle: typeof sessionTitle === 'string' ? sessionTitle : null,
+      cwd: header?.cwd ?? null,
+      action: result.action ?? args?.action ?? null,
+      skill: result.name ?? args?.name ?? null,
+      file: result.displayPath ?? (result.action === 'delete' ? '(skill directory)' : result.path ?? null),
+      path: result.path ?? null,
+      chars: result.chars ?? null,
+      bytes: result.bytes ?? null,
+      absorbedInto: result.absorbedInto ?? null,
+    });
+  };
 
   // ---- the model's tool ---------------------------------------------------
   if (ctx.tools?.register) {
@@ -83,6 +161,12 @@ export async function apply(ctx, config = {}, deps = {}) {
         root: displayRoot,
         standardsPath: STANDARDS_PATH,
         limits,
+        onResult: recordChange,
+        review: {
+          isReviewAgent: (agent) => reviewHarness.isReviewAgent(agent),
+          guardWrite: (agent) => reviewHarness.guardWrite(agent),
+          denyDelete: (agent, name) => reviewHarness.denyDelete(agent, name),
+        },
       });
       const dispose = ctx.tools.register(tool);
       if (typeof dispose === 'function') disposers.push(dispose);
@@ -96,9 +180,26 @@ export async function apply(ctx, config = {}, deps = {}) {
     tooling.error = 'this dsh has no tool registry';
   }
 
+  // ---- session-attributed change history for the Web UI -------------------
+  ctx.inject?.(['webServer'], (scope) => {
+    const webServer = scope.webServer;
+    if (!webServer || typeof webServer.register !== 'function') return;
+    try {
+      const route = createHistoryRoute({ history, root: displayRoot });
+      const register = () => webServer.register(route);
+      if (typeof scope.effect === 'function') {
+        scope.effect(register, `${name}: history route`);
+      } else {
+        register();
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`[${name}] history route not registered: ${error?.message ?? error}`);
+    }
+  });
+
   // ---- fixed skill-first guidance in each new chat's prompt --------------
   if (tooling.ok && config.guidance !== false) {
-    const text = guidanceText({ root: displayRoot, standardsPath: STANDARDS_PATH });
+    const text = guidanceText({ root: displayRoot, standardsPath: STANDARDS_PATH, interval: nudgeInterval });
     const briefed = new WeakMap();
 
     const installGuidance = (agent) => {
@@ -135,6 +236,66 @@ export async function apply(ctx, config = {}, deps = {}) {
     ctx.on?.('agent/created', (payload) => installGuidance(payload?.agent));
     ctx.on?.('agent/session-start', (payload) => installGuidance(payload?.agent));
     ctx.on?.('agent/disposed', (payload) => uninstallGuidance(payload?.agent));
+  }
+
+  // ---- Hermes-parity automatic skill review --------------------------------
+  if (tooling.ok && config.enforce !== false && Number.isInteger(nudgeInterval) && nudgeInterval > 0) {
+    const enforcer = new SkillReviewEnforcer({ interval: nudgeInterval });
+    const topLevelSession = (session) => {
+      const header = session?.header;
+      return !header || (!header.parentSession && header.origin !== 'subagent');
+    };
+    const liveAgents = new Map();
+
+    const rememberAgent = (agent) => {
+      try { reviewHarness.onAgentCreated(agent); } catch (error) {
+        ctx.logger?.warn?.(`[${name}] background review child setup failed: ${error?.message ?? error}`);
+      }
+      if (isTopLevel(agent) && agent?.session?.id != null) liveAgents.set(String(agent.session.id), agent);
+    };
+    const forgetAgent = (agent) => {
+      if (agent?.session?.id != null) {
+        const key = String(agent.session.id);
+        if (liveAgents.get(key) === agent) liveAgents.delete(key);
+      }
+    };
+    ctx.inject?.(['agents'], (scope) => {
+      for (const agent of scope.agents?.list?.() ?? []) rememberAgent(agent);
+    });
+    ctx.on?.('agent/created', (payload) => rememberAgent(payload?.agent));
+    ctx.on?.('agent/session-start', (payload) => rememberAgent(payload?.agent));
+    ctx.on?.('agent/disposed', (payload) => forgetAgent(payload?.agent));
+
+    const findParentAgent = (session) => {
+      const key = session?.id == null ? null : String(session.id);
+      if (key != null && liveAgents.has(key)) return liveAgents.get(key);
+      const agents = serve('agents');
+      const bySessionId = agents?.get?.(session?.id);
+      if (bySessionId) return bySessionId;
+      return key == null ? undefined : agents?.get?.(key);
+    };
+
+    ctx.on?.('session/event', (session, event) => {
+      if (!topLevelSession(session)) return;
+      if (event?.type === 'turn/start') {
+        if (session?.id != null) reviewHarness.cancel(String(session.id));
+        return;
+      }
+      enforcer.observe(session, event);
+      if (event?.type !== 'turn/end') return;
+      const reason = event.data?.reason;
+      const kind = typeof reason === 'string' ? reason : reason?.kind;
+      if (kind !== undefined && kind !== 'completed') return;
+      if (!enforcer.consume(session)) return;
+      const parent = findParentAgent(session);
+      if (!parent || !isTopLevel(parent)) return;
+      const pending = reviewHarness.trigger(parent);
+      if (pending) {
+        pending.catch((error) => {
+          ctx.logger?.warn?.(`[${name}] background skill review failed: ${error?.message ?? error}`);
+        });
+      }
+    });
   }
 
   // Cordis async plugins must return void: returning a handle is rejected as

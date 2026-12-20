@@ -6,10 +6,12 @@
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
-import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
+import { cp, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
+import { fuzzyFindAndReplace, boundaryNote, isAlreadyApplied } from './fuzzy.js';
 
 export const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const MAX_SKILL_NAME = 64;
+export const MAX_CATEGORY_LENGTH = 64;
 export const MAX_SKILL_CHARS = 100_000;
 export const MAX_SKILL_BYTES = 1_048_576;
 export const MAX_FILE_BYTES = 1_048_576;
@@ -25,6 +27,22 @@ export class SkillError extends Error {
     super(message);
     this.name = 'SkillError';
   }
+}
+
+export function validateCategory(category) {
+  if (category === undefined || category === null || category === '') return null;
+  if (typeof category !== 'string') throw new SkillError('category must be a string');
+  if (category.length > MAX_CATEGORY_LENGTH) throw new SkillError(`category is longer than ${MAX_CATEGORY_LENGTH} chars`);
+  if (category.includes('..') || category.startsWith('/') || category.endsWith('/') || category.includes('\\')) {
+    throw new SkillError('category must be a relative lowercase path without traversal');
+  }
+  const parts = category.split('/');
+  for (const part of parts) {
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(part)) {
+      throw new SkillError(`invalid category "${category}": use lowercase letters, digits, dots, underscores or hyphens`);
+    }
+  }
+  return category;
 }
 
 // ---------------------------------------------------------------------------
@@ -552,6 +570,7 @@ export class SkillStore {
     maxDescription = MAX_DESCRIPTION,
     maxFileBytes = MAX_FILE_BYTES,
     home = homedir(),
+    curator = null,
   } = {}) {
     if (!root) throw new SkillError('skills root is required');
     this.root = root;
@@ -559,6 +578,7 @@ export class SkillStore {
     this.maxDescription = maxDescription;
     this.maxFileBytes = maxFileBytes;
     this.home = home;
+    this.curator = curator;
     this._queue = new Map();
   }
 
@@ -692,6 +712,15 @@ export class SkillStore {
     return validateSkillContent(content, name, { ...this._options(), previous });
   }
 
+  async _assertNotLocked(name, action) {
+    if (this.curator?.assertNotLocked) await this.curator.assertNotLocked(name, action);
+  }
+
+  async _recordPatch(name, action) {
+    if (!this.curator?.recordPatch) return;
+    try { await this.curator.recordPatch(name, action); } catch { /* usage sidecar is best effort */ }
+  }
+
   _result(action, name, target, validation, extra = {}) {
     const rel = relative(this.skillDir(name), target);
     return {
@@ -706,8 +735,9 @@ export class SkillStore {
     };
   }
 
-  async create(name, content) {
+  async create(name, content, { category, createdBy = 'learn' } = {}) {
     validateSkillName(name);
+    const validCategory = validateCategory(category);
     const validation = this._validateSkill(content, name);
     return this._withLock(name, async () => {
       const dir = this.skillDir(name);
@@ -717,7 +747,13 @@ export class SkillStore {
       try {
         const target = join(dir, 'SKILL.md');
         await atomicWrite(target, content);
-        return this._result('create', name, target, validation);
+        let usage = null;
+        if (this.curator?.recordCreated) {
+          try {
+            usage = await this.curator.recordCreated(name, { createdBy, category: validCategory });
+          } catch { /* usage sidecar is best effort */ }
+        }
+        return this._result('create', name, target, validation, validCategory ? { category: validCategory } : {});
       } catch (error) {
         await rm(dir, { recursive: true, force: true }).catch(() => {});
         throw error;
@@ -725,80 +761,103 @@ export class SkillStore {
     });
   }
 
-  async edit(name, content) {
+  async edit(name, content, { guard } = {}) {
     validateSkillName(name);
     return this._withLock(name, async () => {
+      await this._assertNotLocked(name, 'edit');
       const dir = await this._ensureSkillExists(name);
       const target = join(dir, 'SKILL.md');
       await this._rejectSymlinkComponents([name, 'SKILL.md']);
       const existing = await this._readExisting(target, 'SKILL.md');
+      if (typeof guard === 'function') await guard({ action: 'edit', name, target, rel: 'SKILL.md' });
       const validation = this._validateSkill(content, name, existing);
       const beforeBytes = Buffer.byteLength(existing, 'utf8');
       await atomicWrite(target, content);
+      await this._recordPatch(name, 'edit');
       return this._result('edit', name, target, validation, { previousBytes: beforeBytes });
     });
   }
 
-  async patch(name, { file_path, old_string, new_string, replace_all = false }) {
+  async patch(name, { file_path, old_string, new_string, replace_all = false }, { guard } = {}) {
     validateSkillName(name);
     if (typeof old_string !== 'string' || old_string === '') throw new SkillError('patch requires a non-empty old_string');
     if (typeof new_string !== 'string') throw new SkillError('patch requires new_string (use an empty string to delete the match)');
     if (typeof replace_all !== 'boolean') throw new SkillError('replace_all must be a boolean');
     return this._withLock(name, async () => {
+      await this._assertNotLocked(name, 'patch');
       const targetInfo = await this._fileTarget(name, file_path);
       await this._ensureParentDirs(targetInfo.dir, targetInfo.parts);
       const original = await this._readExisting(targetInfo.target, targetInfo.rel);
-      const occurrences = original.split(old_string).length - 1;
-      if (occurrences === 0) throw new SkillError(`old_string was not found in ${targetInfo.rel}; read the file first and match it exactly`);
-      if (occurrences > 1 && !replace_all) {
-        throw new SkillError(`old_string occurs ${occurrences} times in ${targetInfo.rel}; pass replace_all=true or include more context`);
+      if (typeof guard === 'function') await guard({ action: 'patch', name, target: targetInfo.target, rel: targetInfo.rel });
+      const replaced = fuzzyFindAndReplace(original, old_string, new_string, { replaceAll: replace_all });
+      if (replaced.error) {
+        let message = replaced.error;
+        if (isAlreadyApplied(original, old_string, new_string)) {
+          message = `${message}\n(new_string is already present in ${targetInfo.rel}; the edit may already have been applied.)`;
+        }
+        throw new SkillError(`${message} [${targetInfo.rel}]`);
       }
-      const updated = replace_all ? original.split(old_string).join(new_string) : original.replace(old_string, () => new_string);
+      const updated = replaced.content;
+      const occurrences = replaced.replacements;
       let validation;
       if (targetInfo.isSkillMd) validation = this._validateSkill(updated, name, original);
       else validation = validateSupportingFile(updated, targetInfo.rel, { maxBytes: this.maxFileBytes, home: this.home, previous: original });
       await atomicWrite(targetInfo.target, updated);
-      return this._result('patch', name, targetInfo.target, validation, { replacements: replace_all ? occurrences : 1 });
+      await this._recordPatch(name, 'patch');
+      const extra = { replacements: occurrences, strategy: replaced.strategy };
+      if (replaced.gutterStripped) extra.gutterStripped = true;
+      const note = boundaryNote(replaced.strategy);
+      if (note) extra.boundaryNote = note;
+      return this._result('patch', name, targetInfo.target, validation, extra);
     });
   }
 
-  async writeFile(name, file_path, file_content) {
+  async writeFile(name, file_path, file_content, { guard } = {}) {
     validateSkillName(name);
     return this._withLock(name, async () => {
+      await this._assertNotLocked(name, 'write_file');
       const targetInfo = await this._fileTarget(name, file_path);
       let validation;
       if (targetInfo.isSkillMd) {
         let previous;
         const st = await lstat(targetInfo.target).catch(() => null);
         if (st?.isFile()) previous = await readFile(targetInfo.target, 'utf8');
+        if (st?.isFile() && typeof guard === 'function') await guard({ action: 'write_file', name, target: targetInfo.target, rel: 'SKILL.md' });
         validation = this._validateSkill(file_content, name, previous);
       } else {
         let previous;
         const st = await lstat(targetInfo.target).catch(() => null);
         if (st?.isFile()) previous = await readFile(targetInfo.target, 'utf8');
+        if (st?.isFile() && typeof guard === 'function') await guard({ action: 'write_file', name, target: targetInfo.target, rel: targetInfo.rel });
         validation = validateSupportingFile(file_content, targetInfo.rel, { maxBytes: this.maxFileBytes, home: this.home, previous });
       }
       await this._ensureParentDirs(targetInfo.dir, targetInfo.parts);
       await atomicWrite(targetInfo.target, file_content);
+      await this._recordPatch(name, 'write_file');
       return this._result('write_file', name, targetInfo.target, validation);
     });
   }
 
-  async removeFile(name, file_path) {
+  async removeFile(name, file_path, { guard } = {}) {
     validateSkillName(name);
     return this._withLock(name, async () => {
+      await this._assertNotLocked(name, 'remove_file');
       const targetInfo = await this._fileTarget(name, file_path, { allowSkillMd: false });
       const st = await lstat(targetInfo.target).catch(() => null);
       if (!st) throw new SkillError(`file not found: ${targetInfo.rel}`);
       if (st.isSymbolicLink()) throw new SkillError(`refusing to remove symlink ${targetInfo.rel}`);
       if (!st.isFile()) throw new SkillError(`${targetInfo.rel} is not a regular file`);
+      if (typeof guard === 'function') await guard({ action: 'remove_file', name, target: targetInfo.target, rel: targetInfo.rel });
       await unlink(targetInfo.target);
+      await this._recordPatch(name, 'remove_file');
       return { action: 'remove_file', name, path: targetInfo.target, displayPath: targetInfo.rel };
     });
   }
 
-  async delete(name, absorbed_into) {
+  async delete(name, absorbed_into, { isReview = false } = {}) {
     validateSkillName(name);
+    await this._assertNotLocked(name, 'delete');
+    if (absorbed_into === undefined || absorbed_into === null) absorbed_into = '';
     if (typeof absorbed_into !== 'string') {
       throw new SkillError('delete requires absorbed_into: pass "" for an explicit prune, or the name of the existing skill that absorbed this skill');
     }
@@ -812,13 +871,134 @@ export class SkillStore {
       const md = await lstat(join(targetDir, 'SKILL.md')).catch(() => null);
       if (!md || !md.isFile()) throw new SkillError(`absorbed_into target "${target}" has no SKILL.md`);
     }
+    if (this.curator?.assertNotPinnedDelete) await this.curator.assertNotPinnedDelete(name);
+    if (isReview) {
+      if (target === '') {
+        throw new SkillError(`Refusing background curator delete of skill "${name}": the review may only archive a skill it has absorbed into an umbrella. Pass absorbed_into=<umbrella>.`);
+      }
+      if (this.curator?.assertBackgroundDeleteAllowed) await this.curator.assertBackgroundDeleteAllowed(name);
+    }
     return this._withLock(name, async () => {
       const dir = await this._ensureSkillExists(name);
       const md = await lstat(join(dir, 'SKILL.md')).catch(() => null);
       if (!md || !md.isFile()) throw new SkillError(`skill "${name}" has no SKILL.md; refusing to delete it`);
+      if (isReview && this.curator?.archive) {
+        const archivedPath = await this.curator.archive(name, target ? `absorbed_into:${target}` : 'background_review');
+        return { action: 'delete', name, path: archivedPath, absorbedInto: target, archived: true };
+      }
       await rm(dir, { recursive: true, force: false });
+      try { await this.curator?.forget?.(name); } catch { /* best effort */ }
       return { action: 'delete', name, path: dir, absorbedInto: target };
     });
+  }
+
+  /**
+   * Hermes-parity atomic batch: up to 20 operations applied in order; any
+   * failure restores every touched skill directory and the usage sidecar.
+   */
+  async batch(operations, { defaultName, isReview = false, guard } = {}) {
+    if (!Array.isArray(operations) || operations.length === 0) throw new SkillError('operations must be a non-empty array');
+    if (operations.length > 20) throw new SkillError(`operations has ${operations.length} entries; the limit is 20`);
+    if (operations.some((op) => op?.action === 'delete') && operations.length > 1) {
+      throw new SkillError('delete cannot be combined with other operations in a batch; run it as a sole operation');
+    }
+
+    const resolved = operations.map((op, index) => {
+      if (!op || typeof op !== 'object' || Array.isArray(op)) throw new SkillError(`operations[${index}] must be an object`);
+      const action = op.action;
+      if (!['create', 'edit', 'patch', 'write_file', 'remove_file', 'delete'].includes(action)) {
+        throw new SkillError(`operations[${index}].action "${action}" is not supported in a batch`);
+      }
+      const name = op.name ?? defaultName;
+      validateSkillName(name);
+      return { ...op, name };
+    });
+
+    const names = [...new Set(resolved.map((op) => op.name))];
+    const snapshotDir = join(this.realRoot, `.batch-${process.pid}-${randomBytes(6).toString('hex')}`);
+    await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
+    const snapshots = new Map();
+    let usageBefore = null;
+    try {
+      usageBefore = await readFile(join(this.realRoot, '.usage.json'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    try {
+      for (const skillName of names) {
+        const dir = join(this.realRoot, skillName);
+        const existed = await lstat(dir).then(() => true).catch(() => false);
+        let snap = null;
+        if (existed) {
+          await this._rejectSymlinkComponents([skillName]);
+          snap = join(snapshotDir, skillName);
+          await cp(dir, snap, { recursive: true, errorOnExist: true, force: false });
+        }
+        snapshots.set(skillName, { existed, snap });
+      }
+
+      const results = [];
+      for (const op of resolved) {
+        let result;
+        switch (op.action) {
+          case 'create':
+            result = await this.create(op.name, op.content, {
+              category: op.category,
+              createdBy: op.created_by === 'agent' || isReview ? 'agent' : (op.created_by ?? 'learn'),
+            });
+            break;
+          case 'edit':
+            result = await this.edit(op.name, op.content, { guard });
+            break;
+          case 'patch':
+            if (op.content !== undefined && (op.old_string !== undefined || op.new_string !== undefined)) {
+              throw new SkillError(`operations[${resolved.indexOf(op)}]: patch takes either old_string/new_string or content, not both`);
+            }
+            if (op.content !== undefined) {
+              result = await this.edit(op.name, op.content, { guard });
+            } else {
+              result = await this.patch(op.name, {
+                file_path: op.file_path,
+                old_string: op.old_string,
+                new_string: op.new_string,
+                replace_all: op.replace_all ?? false,
+              }, { guard });
+            }
+            break;
+          case 'write_file':
+            result = await this.writeFile(op.name, op.file_path, op.file_content, { guard });
+            break;
+          case 'remove_file':
+            result = await this.removeFile(op.name, op.file_path, { guard });
+            break;
+          case 'delete':
+            result = await this.delete(op.name, op.absorbed_into, { isReview });
+            break;
+          default:
+            throw new SkillError(`unsupported batch action "${op.action}"`);
+        }
+        results.push(result);
+      }
+      return results;
+    } catch (error) {
+      for (const [skillName, snap] of snapshots) {
+        const dir = join(this.realRoot, skillName);
+        try {
+          await rm(dir, { recursive: true, force: true });
+          if (snap.existed && snap.snap) await cp(snap.snap, dir, { recursive: true, force: true });
+        } catch { /* rollback is best effort; surface the original error */ }
+      }
+      try {
+        if (usageBefore) {
+          await atomicWrite(join(this.realRoot, '.usage.json'), usageBefore.toString('utf8'));
+        } else {
+          await unlink(join(this.realRoot, '.usage.json')).catch(() => {});
+        }
+      } catch { /* best effort */ }
+      throw error;
+    } finally {
+      await rm(snapshotDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
