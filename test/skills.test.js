@@ -6,7 +6,13 @@ import { join } from 'node:path';
 import { SkillStore, SkillError, parseYamlSubset, validateSkillContent } from '../src/skills.js';
 import { apply, guidanceText, SECTION_NAME, SECTION_ORDER } from '../src/index.js';
 import { SkillReviewEnforcer, createReviewMessage, reviewPrompt } from '../src/enforce.js';
-import { SkillReviewHarness, REVIEW_TOOL_WHITELIST, digestConversation } from '../src/review.js';
+import {
+  SkillReviewHarness,
+  REVIEW_TOOL_WHITELIST,
+  digestConversation,
+  formatBillionContextBlocks,
+  loadBillionContextDigest,
+} from '../src/review.js';
 import { createSkillManageTool } from '../src/tool.js';
 import { SkillHistory } from '../src/history.js';
 import { createHistoryRoute, HISTORY_ROUTE } from '../src/history-route.js';
@@ -684,4 +690,107 @@ test('atomic batch rolls back on failure and enforces limits', async () => {
     store.batch(Array.from({ length: 21 }, () => ({ action: 'write_file', name: 'demo-skill', file_path: 'references/notes.md', file_content: 'x' }))),
     /limit is 20/,
   );
+});
+
+test('formatBillionContextBlocks keeps newest blocks within budget', () => {
+  const blocks = [
+    { blockId: 'b1', topic: 'old topic', summary: 'old summary '.repeat(20) },
+    { blockId: 'b2', topic: 'new topic', summary: 'new summary' },
+  ];
+  const full = formatBillionContextBlocks(blocks);
+  assert.match(full, /billion-context compressed/);
+  assert.match(full, /\[b1\] old topic/);
+  assert.match(full, /\[b2\] new topic/);
+  assert.ok(full.indexOf('[b1]') < full.indexOf('[b2]'));
+  const small = formatBillionContextBlocks(blocks, { maxChars: 400 });
+  assert.match(small, /\[b2\] new topic/);
+  assert.match(small, /omitted/);
+});
+
+test('loadBillionContextDigest reads persisted blocks and falls back when absent', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'skill-bc-'));
+  const dbPath = join(root, 'index.db');
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE blocks (
+    block_id TEXT, session_id TEXT, ord INTEGER, active INTEGER, payload_json TEXT
+  )`);
+  const insert = db.prepare('INSERT INTO blocks VALUES (?, ?, ?, ?, ?)');
+  insert.run('b1', 'abc', 1, 1, JSON.stringify({ blockId: 'b1', topic: 'first', summary: 'first summary' }));
+  insert.run('b2', 'abc', 2, 1, JSON.stringify({ blockId: 'b2', topic: 'second', summary: 'second summary' }));
+  insert.run('b3', 'abc', 3, 0, JSON.stringify({ blockId: 'b3', topic: 'inactive', summary: 'hidden summary' }));
+  db.close();
+
+  const digest = loadBillionContextDigest('session-abc', { dbPath });
+  assert.match(digest, /billion-context compressed/);
+  assert.match(digest, /first summary/);
+  assert.match(digest, /second summary/);
+  assert.doesNotMatch(digest, /hidden summary/);
+  assert.equal(loadBillionContextDigest('session-missing', { dbPath }), '');
+  assert.equal(loadBillionContextDigest('session-abc', { dbPath: join(root, 'nope.db') }), '');
+});
+
+test('background review uses billion-context blocks when available', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'skill-bc-review-'));
+  const { mkdir: mk } = await import('node:fs/promises');
+  const dbDir = join(root, '.local', 'share', 'billion-context', 'sessions');
+  await mk(dbDir, { recursive: true });
+  const dbPath = join(dbDir, 'index.db');
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE blocks (
+    block_id TEXT, session_id TEXT, ord INTEGER, active INTEGER, payload_json TEXT
+  )`);
+  db.prepare('INSERT INTO blocks VALUES (?, ?, ?, ?, ?)').run(
+    'b7', 'parent-bc', 1, 1,
+    JSON.stringify({ blockId: 'b7', topic: 'BC TOPIC', summary: 'BC PERSISTED SUMMARY' }),
+  );
+  db.close();
+
+  const listeners = {};
+  const activations = [];
+  const services = {
+    subagents: {
+      getProvider(name) { return name === 'spawn' ? { name } : undefined; },
+      async startActivation(spec) {
+        activations.push(spec);
+        return { childId: spec.childId, result: Promise.resolve({ text: 'nothing' }), dispose: async () => {} };
+      },
+    },
+  };
+  const ctx = {
+    tools: { register() { return () => {}; } },
+    inject() {},
+    get(name) { return services[name]; },
+    on(event, fn) { (listeners[event] ??= []).push(fn); },
+    logger: { warn() {} },
+  };
+  await apply(
+    ctx,
+    { dir: join(root, 'skills'), home: root, historyPath: join(root, '.history.jsonl'), nudgeInterval: 1 },
+    { defineTool: (tool) => tool },
+  );
+  const session = {
+    id: 'session-parent-bc',
+    header: {},
+    deriveMessages() {
+      return [
+        { role: 'user', content: [{ type: 'text', text: 'recent user message' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'recent assistant message' }] },
+      ];
+    },
+  };
+  const agent = { session, ctx: { inject() {} }, header: {} };
+  for (const fn of listeners['agent/created'] ?? []) fn({ agent });
+  for (const fn of listeners['session/event']) {
+    fn(session, { type: 'tool/call', data: { turn: 1, step: 1, name: 'read' } });
+    fn(session, { type: 'turn/end', data: { turn: 1, reason: 'completed' } });
+  }
+  assert.equal(activations.length, 1);
+  const prompt = activations[0].prompt[0].text;
+  assert.match(prompt, /## Conversation snapshot \(billion-context compressed\)/);
+  assert.match(prompt, /BC PERSISTED SUMMARY/);
+  assert.match(prompt, /## Recent messages \(not yet compressed\)/);
+  assert.match(prompt, /recent user message/);
+  await new Promise((resolve) => setImmediate(resolve));
 });
