@@ -204,7 +204,7 @@ export async function apply(ctx, config = {}, deps = {}) {
     const webServer = scope.webServer;
     if (!webServer || typeof webServer.register !== 'function') return;
     try {
-      const route = createHistoryRoute({ history, root: displayRoot });
+      const route = createHistoryRoute({ history, root: displayRoot, hint: config.hint === true });
       const register = () => webServer.register(route);
       if (typeof scope.effect === 'function') {
         scope.effect(register, `${name}: history route`);

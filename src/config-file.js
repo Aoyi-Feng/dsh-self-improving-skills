@@ -35,6 +35,7 @@ const KEY_TYPES = {
   guidance: 'boolean',
   enforce: 'boolean',
   curator: 'boolean',
+  hint: 'boolean',
   essentialSkills: 'stringArray',
 };
 

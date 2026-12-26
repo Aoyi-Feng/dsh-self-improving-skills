@@ -291,6 +291,7 @@ test('history records session-attributed changes and serves them over the route'
   assert.equal(data.entries[0].action, 'create');
   assert.equal(data.entries[0].skill, 'demo-skill');
   assert.equal(data.entries[0].cwd, '/work');
+  assert.equal(data.ui.hint, false, 'chatbox hint defaults to off');
 
   const history = new SkillHistory({ filePath: historyPath });
   await history.record({ sessionId: 'other-session', action: 'patch', skill: 'demo-skill', file: 'SKILL.md' });

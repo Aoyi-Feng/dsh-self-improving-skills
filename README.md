@@ -89,9 +89,12 @@ Preferences live in a dedicated user file — edit it directly, no YAML needed:
   "enforce": true,
   "guidance": true,
   "curator": true,
+  "hint": false,
   "essentialSkills": []
 }
 ```
+
+`hint: true` shows a small skill-library button at the bottom of each chatbox (off by default). The sidebar panel entry always stays available.
 
 Precedence, per key: built-in defaults < the plugin's row in the profile's `cordis.patch.yml` < this file. Path values accept `~` (`dir`, `home`, `historyPath`, `archiveDir`). Keys starting with `_` are documentation and ignored; unknown or wrongly typed keys are logged and ignored; a missing or malformed file never blocks the plugin — defaults apply. Changes take effect after restarting or reloading the DSH profile. The curator CLI separately honors `DSH_SKILLS_DIR` for the skills root.
 
@@ -201,9 +204,12 @@ DSH 监视技能根目录（chokidar，深度 1）。新建、替换、删除 `S
   "enforce": true,
   "guidance": true,
   "curator": true,
+  "hint": false,
   "essentialSkills": []
 }
 ```
+
+`hint: true` 在每个聊天框底部显示一个技能库小按钮（默认关）。侧边栏的技能库面板入口始终保留。
 
 逐键优先级：内置默认 < profile `cordis.patch.yml` 里本插件的行 < 本文件。路径值支持 `~`（`dir`、`home`、`historyPath`、`archiveDir`）。以 `_` 开头的键是说明文字、会被忽略；未知或类型错误的键记日志后忽略；文件缺失或 JSON 损坏不会挡住插件加载——走默认值。改完要重启或重载 DSH profile 才生效。curator CLI 另认环境变量 `DSH_SKILLS_DIR` 指定技能根目录。
 

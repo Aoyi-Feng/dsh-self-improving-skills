@@ -13,7 +13,7 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-export function createHistoryRoute({ history, root }) {
+export function createHistoryRoute({ history, root, hint = false }) {
   return {
     kind: 'exact',
     path: HISTORY_ROUTE,
@@ -28,12 +28,15 @@ export function createHistoryRoute({ history, root }) {
         const sessionId = url.searchParams.get('sessionId') || undefined;
         const limit = url.searchParams.get('limit') ?? undefined;
         const entries = await history.list({ sessionId, limit });
-        const payload = {
-          entries,
-          root,
-          historyPath: history.filePath,
-          generatedAt: new Date().toISOString(),
-        };
+      const payload = {
+        entries,
+        root,
+        historyPath: history.filePath,
+        // UI preferences the client half reads from this payload: the chatbox
+        // hint button is off unless the user enables it in the config file.
+        ui: { hint: hint === true },
+        generatedAt: new Date().toISOString(),
+      };
         if (req.method === 'HEAD') {
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
           res.end();

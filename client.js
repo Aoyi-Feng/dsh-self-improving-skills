@@ -63,7 +63,7 @@ window.__ModuleLoader__.load({
     }
 
     function useHistory(sessionId, refreshMs) {
-      const [state, setState] = useState({ entries: [], root: null, historyPath: null, loading: true, error: null });
+      const [state, setState] = useState({ entries: [], root: null, historyPath: null, hint: false, loading: true, error: null });
       const [tick, setTick] = useState(0);
       useEffect(() => {
         let alive = true;
@@ -76,6 +76,7 @@ window.__ModuleLoader__.load({
               entries: data.entries,
               root: data.root ?? null,
               historyPath: data.historyPath ?? null,
+              hint: data.ui?.hint === true,
               loading: false,
               error: null,
             });
@@ -192,11 +193,14 @@ window.__ModuleLoader__.load({
     }
 
     function SkillHint({ sessionId, onOpen }) {
-      const { entries } = useHistory(sessionId, 8000);
+      const { entries, hint } = useHistory(sessionId, 8000);
       const latest = entries[0];
       const text = latest
         ? `技能库 · 本会话变更 ${entries.length} 项 · 最近：${ACTION_LABEL[latest.action] || latest.action} ${latest.skill}`
         : '技能库 · 用 skill_manage 记录可复用流程';
+      // The chatbox hint is a user preference (config file `hint`, default off):
+      // render nothing until the host confirms it is enabled.
+      if (hint !== true) return null;
       return h('button', {
         type: 'button',
         style: styles.hint,
