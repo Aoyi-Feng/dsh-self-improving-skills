@@ -10,6 +10,10 @@ import { randomUUID } from 'node:crypto';
 
 export const DEFAULT_NUDGE_INTERVAL = 10;
 
+// How many make-up reviews one interrupted cadence round may get before the
+// round is abandoned (counter reset, next round starts from a full cadence).
+export const DEFAULT_MAX_MAKEUPS = 1;
+
 export const REVIEW_NOTICE_SUMMARY = 'Skill review due: check and update the skill library';
 
 const LESSON_LAYER_BLOCK = [
@@ -94,18 +98,41 @@ export function createReviewMessage({ interval = DEFAULT_NUDGE_INTERVAL, standar
 }
 
 export class SkillReviewEnforcer {
-  constructor({ interval = DEFAULT_NUDGE_INTERVAL } = {}) {
+  constructor({ interval = DEFAULT_NUDGE_INTERVAL, maxMakeups = DEFAULT_MAX_MAKEUPS } = {}) {
     this.interval = Number.isInteger(interval) && interval > 0 ? interval : 0;
-    this.states = new WeakMap();
+    this.maxMakeups = Number.isInteger(maxMakeups) && maxMakeups >= 0 ? maxMakeups : DEFAULT_MAX_MAKEUPS;
+    // Keyed by session id (string) so the harness can report outcomes for a
+    // parent by id while events arrive with the session object.
+    this.states = new Map();
+    // Keys dropped by forget(): outcomes arriving after disposal must not
+    // resurrect state for a session that is gone.
+    this.dead = new Set();
+  }
+
+  stateKey(session) {
+    if (session == null) return null;
+    if (typeof session === 'string') return session;
+    const id = session.id ?? session.header?.id ?? session.session?.id;
+    return id == null ? null : String(id);
   }
 
   stateFor(session) {
-    let state = this.states.get(session);
+    const key = this.stateKey(session);
+    if (key == null || this.dead.has(key)) return undefined;
+    let state = this.states.get(key);
     if (state === undefined) {
-      state = { itersSinceSkill: 0, countedSteps: new Set() };
-      this.states.set(session, state);
+      state = { itersSinceSkill: 0, countedSteps: new Set(), owed: false, makeups: 0 };
+      this.states.set(key, state);
     }
     return state;
+  }
+
+  /** Drop the tracked state for a session (e.g. when its agent is disposed). */
+  forget(session) {
+    const key = this.stateKey(session);
+    if (key == null) return;
+    this.states.delete(key);
+    this.dead.add(key);
   }
 
   /** Observe a session event; counts distinct tool-calling steps since skill_manage. */
@@ -114,6 +141,7 @@ export class SkillReviewEnforcer {
     if (event.type !== 'tool/call') return;
     const data = event.data ?? {};
     const state = this.stateFor(session);
+    if (!state) return;
     if (data.name === 'skill_manage') {
       state.itersSinceSkill = 0;
       state.countedSteps.clear();
@@ -129,18 +157,62 @@ export class SkillReviewEnforcer {
   /** True when the session has reached the review cadence. */
   isDue(session) {
     if (this.interval === 0 || session == null) return false;
-    return this.stateFor(session).itersSinceSkill >= this.interval;
+    const state = this.stateFor(session);
+    return state != null && state.itersSinceSkill >= this.interval;
   }
 
   /**
-   * Call at a completed turn end: resets the counter and returns true when a
-   * background review fork should be spawned (once per due window).
+   * Call at a completed turn end. Returns 'makeup' when a previously
+   * interrupted review should be retried, 'cadence' when the session reached
+   * the review cadence, or null. The cadence counter is NOT reset here: only
+   * complete() resets it, once the review fork actually finished, so an
+   * interrupted review no longer silently consumes its review opportunity.
    */
   consume(session) {
-    if (!this.isDue(session)) return false;
+    if (this.interval === 0 || session == null) return null;
     const state = this.stateFor(session);
+    if (!state) return null;
+    if (state.owed) {
+      state.owed = false;
+      state.makeups += 1;
+      return 'makeup';
+    }
+    if (state.itersSinceSkill >= this.interval) {
+      state.makeups = 0;
+      return 'cadence';
+    }
+    return null;
+  }
+
+  /** The review fork finished normally: reset this session's cadence counter. */
+  complete(session) {
+    const state = this.stateFor(session);
+    if (!state) return;
     state.itersSinceSkill = 0;
     state.countedSteps.clear();
+    state.owed = false;
+    state.makeups = 0;
+  }
+
+  /**
+   * The review fork was interrupted (cancelled/aborted). Returns true when the
+   * session was marked owed a make-up review (spawned at the next completed
+   * turn end); false when the make-up cap was reached — the round is then
+   * abandoned and the counter reset so the next round starts from a full
+   * cadence instead of re-triggering every turn.
+   */
+  interrupt(session) {
+    if (this.interval === 0 || session == null) return false;
+    const state = this.stateFor(session);
+    if (!state) return false;
+    if (state.makeups >= this.maxMakeups) {
+      state.owed = false;
+      state.itersSinceSkill = 0;
+      state.countedSteps.clear();
+      state.makeups = 0;
+      return false;
+    }
+    state.owed = true;
     return true;
   }
 }

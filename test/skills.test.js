@@ -333,7 +333,7 @@ test('review prompt carries Hermes guidance and the 100k rule', () => {
 
 test('enforcer counts tool-call steps and consumes once on completed turn', () => {
   const enforcer = new SkillReviewEnforcer({ interval: 3 });
-  const session = {};
+  const session = { id: 's1' };
   const call = (turn, step, name = 'read') => ({
     type: 'tool/call',
     data: { turn, step, name },
@@ -343,18 +343,66 @@ test('enforcer counts tool-call steps and consumes once on completed turn', () =
   enforcer.observe(session, call(1, 1, 'grep')); // same step counts once
   enforcer.observe(session, call(1, 2));
   assert.equal(enforcer.isDue(session), false);
-  assert.equal(enforcer.consume(session), false);
+  assert.equal(enforcer.consume(session), null);
 
   enforcer.observe(session, call(1, 3));
   assert.equal(enforcer.isDue(session), true);
-  assert.equal(enforcer.consume(session), true);
-  assert.equal(enforcer.consume(session), false); // one review per due window
+  assert.equal(enforcer.consume(session), 'cadence');
+  // The counter is NOT reset at trigger time: an interrupted review must not
+  // silently consume its opportunity (issue #1). Only complete() resets.
+  assert.equal(enforcer.isDue(session), true);
+  enforcer.complete(session);
+  assert.equal(enforcer.isDue(session), false);
+  assert.equal(enforcer.consume(session), null);
 
   enforcer.observe(session, call(2, 1));
   enforcer.observe(session, call(2, 2));
   enforcer.observe(session, call(2, 3, 'skill_manage'));
   enforcer.observe(session, call(2, 4));
-  assert.equal(enforcer.consume(session), false);
+  assert.equal(enforcer.consume(session), null);
+});
+
+test('enforcer marks owed make-up when a review is interrupted, abandons at cap', () => {
+  const enforcer = new SkillReviewEnforcer({ interval: 2 });
+  const session = { id: 's2' };
+  const call = (turn, step, name = 'read') => ({
+    type: 'tool/call',
+    data: { turn, step, name },
+  });
+
+  enforcer.observe(session, call(1, 1));
+  enforcer.observe(session, call(1, 2));
+  assert.equal(enforcer.consume(session), 'cadence');
+  // Interrupted before finishing: the session is owed a make-up review.
+  assert.equal(enforcer.interrupt(session), true);
+  assert.equal(enforcer.consume(session), 'makeup');
+
+  // The make-up is interrupted too: cap (1) reached -> round abandoned and
+  // the counter reset so the next round starts from a full cadence.
+  assert.equal(enforcer.interrupt(session), false);
+  assert.equal(enforcer.isDue(session), false);
+  assert.equal(enforcer.consume(session), null);
+
+  // A normally finished review resets the cadence directly.
+  enforcer.observe(session, call(2, 1));
+  enforcer.observe(session, call(2, 2));
+  assert.equal(enforcer.consume(session), 'cadence');
+  enforcer.complete(session);
+  assert.equal(enforcer.consume(session), null);
+});
+
+test('enforcer forgets disposed sessions and does not resurrect state', () => {
+  const enforcer = new SkillReviewEnforcer({ interval: 1 });
+  const session = { id: 's3' };
+  enforcer.observe(session, { type: 'tool/call', data: { turn: 1, step: 1, name: 'read' } });
+  assert.equal(enforcer.isDue(session), true);
+  enforcer.forget(session);
+  assert.equal(enforcer.isDue(session), false);
+  // Outcomes arriving after disposal must not resurrect state.
+  assert.equal(enforcer.interrupt(session), false);
+  assert.equal(enforcer.consume(session), null);
+  enforcer.complete(session);
+  assert.equal(enforcer.consume(session), null);
 });
 
 test('apply wires the background review child at completed turn end', async () => {

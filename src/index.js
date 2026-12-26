@@ -120,7 +120,27 @@ export async function apply(ctx, config = {}, deps = {}) {
     }
   };
 
+  // Best-effort session title/cwd for history entries spawned outside a tool
+  // call (review outcomes); never blocks or throws.
+  const sessionMetaFor = (sessionId) => {
+    try {
+      const agents = serve('agents');
+      const session = agents?.get?.(sessionId)?.session;
+      const titles = serve('sessionTitle');
+      const title = session ? titles?.get?.(session)?.title : null;
+      return {
+        sessionTitle: typeof title === 'string' ? title : null,
+        cwd: session?.header?.cwd ?? null,
+      };
+    } catch {
+      return { sessionTitle: null, cwd: null };
+    }
+  };
+
   const nudgeInterval = config.nudgeInterval ?? DEFAULT_NUDGE_INTERVAL;
+  // The enforcer is created in the enforce block below; the harness reports
+  // review outcomes through this late-bound hook (a no-op until then).
+  let reviewEnforcer = null;
   const reviewHarness = new SkillReviewHarness({
     store,
     getService: serve,
@@ -128,6 +148,33 @@ export async function apply(ctx, config = {}, deps = {}) {
     interval: nudgeInterval,
     standardsPath: STANDARDS_PATH,
     logger: ctx.logger,
+    onOutcome: (parentSessionId, outcome) => {
+      if (!reviewEnforcer) return;
+      if (outcome === 'completed') {
+        reviewEnforcer.complete(parentSessionId);
+        return;
+      }
+      if (outcome !== 'interrupted') return;
+      const owed = reviewEnforcer.interrupt(parentSessionId);
+      const meta = sessionMetaFor(parentSessionId);
+      void history.record({
+        sessionId: parentSessionId,
+        sessionTitle: meta.sessionTitle,
+        cwd: meta.cwd,
+        action: owed ? 'review_interrupted' : 'review_abandoned',
+        skill: null,
+        file: null,
+        path: null,
+        chars: null,
+        bytes: null,
+        absorbedInto: null,
+      }).catch((error) => {
+        ctx.logger?.warn?.(`[${name}] history record failed: ${error?.message ?? error}`);
+      });
+      if (config.debug) {
+        ctx.logger?.debug?.(`[${name}] background skill review ${owed ? 'interrupted (make-up owed at next completed turn)' : 'abandoned (make-up cap reached; cadence reset)'} for session ${parentSessionId}`);
+      }
+    },
   });
 
   // Usage telemetry: every skill load bumps the view/use clock in the sidecar.
@@ -260,6 +307,7 @@ export async function apply(ctx, config = {}, deps = {}) {
   // ---- Hermes-parity automatic skill review --------------------------------
   if (tooling.ok && config.enforce !== false && Number.isInteger(nudgeInterval) && nudgeInterval > 0) {
     const enforcer = new SkillReviewEnforcer({ interval: nudgeInterval });
+    reviewEnforcer = enforcer;
     const topLevelSession = (session) => {
       const header = session?.header;
       return !header || (!header.parentSession && header.origin !== 'subagent');
@@ -276,6 +324,7 @@ export async function apply(ctx, config = {}, deps = {}) {
       if (agent?.session?.id != null) {
         const key = String(agent.session.id);
         if (liveAgents.get(key) === agent) liveAgents.delete(key);
+        enforcer.forget(key);
       }
     };
     ctx.inject?.(['agents'], (scope) => {
@@ -305,15 +354,25 @@ export async function apply(ctx, config = {}, deps = {}) {
       const reason = event.data?.reason;
       const kind = typeof reason === 'string' ? reason : reason?.kind;
       if (kind !== undefined && kind !== 'completed') return;
-      if (!enforcer.consume(session)) return;
+      const sessionId = session?.id == null ? null : String(session.id);
+      // A review fork is already running for this session: leave the cadence
+      // counter alone — the fork's outcome (complete/interrupt) decides what
+      // happens next instead of spawning a superseding review every turn.
+      if (sessionId != null && reviewHarness.isActive(sessionId)) return;
+      const due = enforcer.consume(session);
+      if (!due) return;
       const parent = findParentAgent(session);
       if (!parent || !isTopLevel(parent)) return;
       const pending = reviewHarness.trigger(parent);
-      if (pending) {
-        pending.catch((error) => {
-          ctx.logger?.warn?.(`[${name}] background skill review failed: ${error?.message ?? error}`);
-        });
+      if (!pending) {
+        // The fork could not start (dependency unavailable). Reset the counter
+        // so a broken dependency does not re-warn on every completed turn.
+        enforcer.complete(session);
+        return;
       }
+      pending.catch((error) => {
+        ctx.logger?.warn?.(`[${name}] background skill review failed: ${error?.message ?? error}`);
+      });
     });
   }
 

@@ -41,13 +41,18 @@ function expandHome(filePath, home) {
 }
 
 export class SkillReviewHarness {
-  constructor({ store, getService, home = homedir(), interval = 10, standardsPath, logger } = {}) {
+  constructor({ store, getService, home = homedir(), interval = 10, standardsPath, logger, onOutcome } = {}) {
     this.store = store;
     this.getService = getService;
     this.home = home;
     this.interval = interval;
     this.standardsPath = standardsPath;
     this.logger = logger;
+    // (parentSessionId, 'completed'|'interrupted') => void; fired once per
+    // review fork. 'completed' when the fork finished successfully;
+    // 'interrupted' when a real cancellation killed it (a superseding
+    // trigger does NOT count as an interruption).
+    this.onOutcome = onOutcome;
     this.pending = new Map(); // childId -> { parentSessionId, controller }
     this.active = new Map(); // parentSessionId -> { controller, childId, activation, promise }
     this.children = new WeakSet();
@@ -144,13 +149,28 @@ export class SkillReviewHarness {
     return this.attachChild(agent, childId);
   }
 
-  cancel(parentSessionId) {
+  /** True while a review fork is running (or starting) for this parent. */
+  isActive(parentSessionId) {
+    return this.active.has(parentSessionId);
+  }
+
+  /**
+   * Cancel the running review for a parent session. `interrupt: false` marks a
+   * superseding replace (a new trigger takes over) — only a real interruption
+   * reports the 'interrupted' outcome.
+   */
+  cancel(parentSessionId, { interrupt = true } = {}) {
     const entry = this.active.get(parentSessionId);
     if (!entry) return;
     this.active.delete(parentSessionId);
     this.pending.delete(entry.childId);
     try { entry.controller.abort(); } catch { /* ignore */ }
     try { void entry.activation?.dispose?.()?.catch?.(() => {}); } catch { /* ignore */ }
+    if (interrupt) this.notify(parentSessionId, 'interrupted');
+  }
+
+  notify(parentSessionId, outcome) {
+    try { this.onOutcome?.(parentSessionId, outcome); } catch { /* an observer must not break the harness */ }
   }
 
   /**
@@ -172,7 +192,7 @@ export class SkillReviewHarness {
     }
 
     const parentSessionId = String(parentAgent.session.id);
-    this.cancel(parentSessionId);
+    this.cancel(parentSessionId, { interrupt: false });
     const childId = randomUUID();
     const controller = new AbortController();
     const entry = { controller, childId, activation: undefined, promise: undefined };
@@ -184,6 +204,7 @@ export class SkillReviewHarness {
       standardsPath: this.standardsPath,
     });
     const run = (async () => {
+      let finished = false;
       try {
         const activation = await subagents.startActivation({
           provider: 'fork',
@@ -212,13 +233,19 @@ export class SkillReviewHarness {
           }
           try { await activation.dispose?.(); } catch { /* ignore */ }
         }
+        finished = true;
       } catch (error) {
         if (!controller.signal.aborted) {
           this.logger?.warn?.(`[dsh-self-improving-skills] background skill review failed: ${error?.message ?? error}`);
         }
       } finally {
         this.pending.delete(childId);
-        if (this.active.get(parentSessionId) === entry) this.active.delete(parentSessionId);
+        const wasCurrent = this.active.get(parentSessionId) === entry;
+        if (wasCurrent) this.active.delete(parentSessionId);
+        // Report the outcome once. An aborted run was already reported by
+        // cancel(); a failed run reports nothing — the cadence counter stays
+        // due, so the next completed turn retries naturally.
+        if (wasCurrent && finished && !controller.signal.aborted) this.notify(parentSessionId, 'completed');
       }
     })();
     entry.promise = run;
@@ -235,6 +262,6 @@ export class SkillReviewHarness {
 
   dispose() {
     this.disposed = true;
-    for (const parentId of [...this.active.keys()]) this.cancel(parentId);
+    for (const parentId of [...this.active.keys()]) this.cancel(parentId, { interrupt: false });
   }
 }

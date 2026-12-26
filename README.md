@@ -16,6 +16,7 @@ It leaves DSH's skill discovery, catalog injection, and `skill` loader untouched
 - **Skill-first guidance** — a fixed system-prompt section (order 9600) telling the model to record procedures, pitfalls, and user preferences with `skill_manage` when it learns them.
 - **Authoring standards** — `references/authoring-standards.md` for DSH tool names and layout.
 - **Hermes-parity background skill review** — after a completed turn with `nudgeInterval` tool-calling steps since the last `skill_manage` call (default 10), start a DSH background fork of the main session. The fork is seeded by DSH with the parent's completed history, so it has exactly the same context as the main session, including DSH's compaction state (and any external context compressor's fork/resume inheritance). No local transcript digest is built. The child runs with caller-only delivery, a strict tool whitelist, read-before-write, and scripts-only read access.
+- **Interrupted reviews are made up, not lost** — the cadence counter resets only when a review fork actually finishes. If a review is interrupted (e.g. the next user message cancels it), the session is marked owed and the make-up review spawns at the next completed turn; after one make-up per round the round is abandoned. Every interruption and abandonment is appended to the change history (`review_interrupted` / `review_abandoned`), so a lost review is never silent.
 
 ## Install
 
@@ -90,11 +91,14 @@ Preferences live in a dedicated user file — edit it directly, no YAML needed:
   "guidance": true,
   "curator": true,
   "hint": false,
+  "debug": false,
   "essentialSkills": []
 }
 ```
 
 `hint: true` shows a small skill-library button at the bottom of each chatbox (off by default). The sidebar panel entry always stays available.
+
+`debug: true` adds a log line per interrupted or abandoned background review (developer aid; the history entries are recorded either way).
 
 Precedence, per key: built-in defaults < the plugin's row in the profile's `cordis.patch.yml` < this file. Path values accept `~` (`dir`, `home`, `historyPath`, `archiveDir`). Keys starting with `_` are documentation and ignored; unknown or wrongly typed keys are logged and ignored; a missing or malformed file never blocks the plugin — defaults apply. Changes take effect after restarting or reloading the DSH profile. The curator CLI separately honors `DSH_SKILLS_DIR` for the skills root.
 
@@ -131,6 +135,7 @@ npm test
 - **Skill-first 指引** — 固定系统提示词段（order 9600），告诉模型：干活时学到流程、坑、用户偏好，就用 `skill_manage` 记下来。
 - **写作标准** — `references/authoring-standards.md`，按 DSH 的工具名和目录布局改写。
 - **Hermes 对齐的后台技能复盘** — 距上次 `skill_manage` 调用累计 `nudgeInterval` 个工具调用步（默认 10）后，若本轮正常结束，就 fork 一个主会话的后台子会话。fork 由 DSH 用父会话的已完成历史种子化，因此和主会话上下文完全一致（包括 DSH 的压缩状态，以及外部上下文压缩器的 fork/resume 继承）。不在本地另建转录摘要。子会话只允许调用白名单工具、写入前必须先读、只有 scripts 目录可执行读取。
+- **复盘被打断不丢机会** — 计数只在复盘子会话真正结束时清零。复盘被中断（比如下一条用户消息把它取消）时，该会话记为欠一次复盘，下一个正常结束的回合自动补跑；每轮最多补一次，超了就放弃本轮。每次中断与放弃都追加进变更历史（`review_interrupted` / `review_abandoned`），复盘丢了不再是静默的。
 
 ## 安装
 
@@ -205,11 +210,14 @@ DSH 监视技能根目录（chokidar，深度 1）。新建、替换、删除 `S
   "guidance": true,
   "curator": true,
   "hint": false,
+  "debug": false,
   "essentialSkills": []
 }
 ```
 
 `hint: true` 在每个聊天框底部显示一个技能库小按钮（默认关）。侧边栏的技能库面板入口始终保留。
+
+`debug: true` 会在每次复盘被中断或放弃时多记一条日志（开发者调试用；历史条目无论如何都会记）。
 
 逐键优先级：内置默认 < profile `cordis.patch.yml` 里本插件的行 < 本文件。路径值支持 `~`（`dir`、`home`、`historyPath`、`archiveDir`）。以 `_` 开头的键是说明文字、会被忽略；未知或类型错误的键记日志后忽略；文件缺失或 JSON 损坏不会挡住插件加载——走默认值。改完要重启或重载 DSH profile 才生效。curator CLI 另认环境变量 `DSH_SKILLS_DIR` 指定技能根目录。
 
