@@ -97,6 +97,13 @@ Set on the plugin row in the profile's `cordis.patch.yml`:
 npm test
 ```
 
+## Safety and behavior
+
+- **No external network, no exfiltration.** The plugin makes no outbound HTTP requests. The only HTTP surface is a host-local route (`/dsh-self-improving-skills/history`) that serves the write history to the Web UI; anonymous remote requests are refused by the web carrier. All state stays local: skills under `~/.dsh/skills/<name>/`, curator sidecars at the skills root (`~/.dsh/skills/.usage.json`, `~/.dsh/skills/.archive/<name>/`), and the write history at `~/.dsh/self-improving-skills/history.jsonl` (mode 0600).
+- **Extra model requests.** The background review spawns a child session that runs real model calls (one review turn per `nudgeInterval` tool-calling steps, default 10). Set `nudgeInterval: 0` to disable it, or `enforce: false` to keep the tool without the periodic review.
+- **Write scope.** `skill_manage` writes only inside `~/.dsh/skills/<skill-name>/`; path escapes, symlinks, and secret-like content are rejected. It never touches DSH core, other plugins, or anything outside the skills root.
+- **Turning the plugin off.** The `skill_manage` tool, the prompt guidance section, and the background review all disappear. Skills already written stay on disk as plain files and DSH keeps loading them through its own skill mechanism — nothing is locked into the plugin.
+
 ## License
 
 MIT
@@ -197,6 +204,13 @@ DSH 监视技能根目录（chokidar，深度 1）。新建、替换、删除 `S
 ```bash
 npm test
 ```
+
+## 安全与行为
+
+- **不联外网、不外发数据。** 插件不发起任何对外 HTTP 请求。唯一的 HTTP 面是宿主本机路由（`/dsh-self-improving-skills/history`），只把写入历史提供给 Web UI；匿名远程请求会被 web carrier 拒绝。所有状态都在本地：技能在 `~/.dsh/skills/<name>/`，curator sidecar 在技能根目录（`~/.dsh/skills/.usage.json`、`~/.dsh/skills/.archive/<name>/`），写入历史在 `~/.dsh/self-improving-skills/history.jsonl`（0600 权限）。
+- **会额外发模型请求。** 后台复盘会 fork 一个子会话跑真实的模型调用（每 `nudgeInterval` 个工具调用步一次复盘轮，默认 10）。设 `nudgeInterval: 0` 可关闭；设 `enforce: false` 可保留工具但去掉周期复盘。
+- **写入范围。** `skill_manage` 只写 `~/.dsh/skills/<skill-name>/` 内部；路径逃逸、symlink、类密钥内容一律拒绝。绝不碰 DSH 核心、其他插件或技能根目录之外的任何东西。
+- **关掉插件之后。** `skill_manage` 工具、提示词指引段、后台复盘全部消失。已写出的技能以普通文件留在磁盘上，DSH 照常用自己的技能机制加载——没有任何东西被锁死在插件里。
 
 ## 许可证
 
