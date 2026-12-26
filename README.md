@@ -106,7 +106,7 @@ npm test
 
 ## License
 
-MIT
+[MIT + No Capture License (MITNC-1.1)](LICENSE) — MIT-style terms for everyone except Excluded Parties (entities meeting the Section 2(a) conduct criteria). Source-available, not OSI open source. SPDX: `LicenseRef-MITNC-1.1`.
 
 ---
 
@@ -214,4 +214,4 @@ npm test
 
 ## 许可证
 
-MIT
+[MIT + No Capture License（MITNC-1.1）](LICENSE) —— 对除「排除方」（满足第 2(a) 条行为标准的实体）之外的所有人给出 MIT 式条款。属 source-available，非 OSI 开源。SPDX：`LicenseRef-MITNC-1.1`。

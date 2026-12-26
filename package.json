@@ -21,6 +21,7 @@
     "bin",
     "client.js",
     "references",
+    "LICENSE",
     "cordis.patch.yml",
     "dsh.plugin.json",
     "README.md",
@@ -49,7 +50,7 @@
     "skills",
     "hermes"
   ],
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.1",
   "author": "LeoFeng",
   "repository": {
     "type": "git",
