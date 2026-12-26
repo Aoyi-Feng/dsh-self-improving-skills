@@ -1,5 +1,7 @@
 # dsh-self-improving-skills
 
+English | [中文](#中文)
+
 Incremental Hermes-parity self-improving skills for DeepSeek Harness. It leaves DSH's skill discovery, catalog injection, and `skill` loader untouched and adds:
 
 - **`skill_manage`** — a tool that creates and edits skills in the existing `~/.dsh/skills/` library. Advertised call shape is an atomic `operations` array (`create`, `patch` targeted/full rewrite, `write_file`, `remove_file`, `delete`; up to 20 ops; delete sole op). Legacy flat `action`/`name` fields are also accepted for compatibility.
@@ -43,7 +45,7 @@ All operations are atomic: any failure rolls back every touched skill directory 
 - Content scan on new lines: private keys, cloud/API tokens, credential-like assignments, and personal home absolute paths.
 - Atomic writes (temp file + rename in the same directory) under a per-skill lock.
 - Existing skills are never migrated or rewritten; guards only inspect lines added or changed by the tool.
-- Curator guards: `locked` blocks edit/patch/write_file/remove_file/delete/create? (create is exempt); corrupt `.usage.json` fails closed for lock checks. `pinned`/essential blocks delete while edits remain allowed. Background review may only delete/archive curator-managed (`created_by: "agent"`) skills with `absorbed_into=<umbrella>`; non-curator-managed, pinned, or locked targets are refused.
+- Curator guards: `locked` blocks edit/patch/write_file/remove_file/delete (create is exempt); corrupt `.usage.json` fails closed for lock checks. `pinned`/essential blocks delete while edits remain allowed. Background review may only delete/archive curator-managed (`created_by: "agent"`) skills with `absorbed_into=<umbrella>`; non-curator-managed, pinned, or locked targets are refused.
 - Background review: only `skill`, `skill_manage`, `read`, `grep`, and `glob` are allowed; existing targets require read-before-write in the review turn (`skill(name)` for SKILL.md, `read(file_path=...)` for supporting files); non-whitelisted calls are denied at dispatch while the full tool schema is retained for cache parity.
 - Automatic review: `skill_manage` calls reset the step counter; a completed turn crossing the interval triggers at most one review child with a compressed conversation snapshot; aborted turns do not trigger it.
 
@@ -90,5 +92,102 @@ npm test
 ```
 
 ## License
+
+MIT
+
+---
+
+## 中文
+
+DeepSeek Harness 的增量式「自我改进技能」插件，行为对齐 Hermes。它不改动 DSH 的技能目录扫描、catalog 注入和 `skill` 加载工具，只新增：
+
+- **`skill_manage` 工具** — 在现有 `~/.dsh/skills/` 技能库里创建和编辑技能。推荐调用形式是原子 `operations` 数组（`create`、`patch` 定点替换/全文重写、`write_file`、`remove_file`、`delete`；最多 20 个操作；delete 必须单独一个操作）。为兼容旧版，也接受扁平的 `action`/`name` 字段。
+- **Hermes 模糊补丁** — 完整 10 级匹配链：精确 → 去行首尾空格 → 空白归一 → 缩进容错 → 转义归一 → 边界裁剪 → Unicode 归一 → 空白折叠 → 块锚定 → 上下文感知，带「已应用」检测和最近行提示。
+- **Curator 状态** — `.usage.json` sidecar 记录来源（`created_by`：前台创建为 `learn`，后台复盘创建为 `agent`）、使用/查看/补丁计数、分类、pinned、locked；`.archive/` 让后台复盘的删除可恢复。
+- **Skill-first 指引** — 固定系统提示词段（order 9600），告诉模型：干活时学到流程、坑、用户偏好，就用 `skill_manage` 记下来。
+- **写作标准** — `references/authoring-standards.md`，按 DSH 的工具名和目录布局改写。
+- **Hermes 对齐的后台技能复盘** — 距上次 `skill_manage` 调用累计 `nudgeInterval` 个工具调用步（默认 10）后，若本轮正常结束，就 fork 一个主会话的后台子会话。fork 由 DSH 用父会话的已完成历史种子化，因此和主会话上下文完全一致（包括 DSH 的压缩状态，以及外部上下文压缩器的 fork/resume 继承）。不在本地另建转录摘要。子会话只允许调用白名单工具、写入前必须先读、只有 scripts 目录可执行读取。
+
+## 安装
+
+从 DSH 插件市场安装 `dsh-self-improving-skills`，或把包作为 plugin bundle 装进某个 profile。需要 DeepSeek Harness 0.1.5-rc.2 及以上；在 0.3.0-rc.4 上测试通过。配置键见 `cordis.patch.yml`。
+
+新会话开始后，工具列表里会出现 `skill_manage`，系统提示词里会出现「Skills: record what you learn」一段。
+
+## 工具
+
+推荐调用形式（对齐 Hermes）：
+
+```json
+{"operations": [{"action": "patch", "name": "demo-skill", "old_string": "old", "new_string": "new"}]}
+```
+
+| action | 作用 |
+| --- | --- |
+| `create` | 用 `content` 写新 `SKILL.md`；可选 `category` 会校验并记入 sidecar（DSH 加载扁平布局，目录仍是 `<root>/<name>`） |
+| `patch` | 对 `SKILL.md` 或 `file_path` 做 `old_string`/`new_string` 模糊替换；只给 `content` 则全文重写 SKILL.md |
+| `write_file` | 在 `references/`、`templates/`、`scripts/`、`assets/` 下新建或替换支持文件（也可写/校验 `SKILL.md`） |
+| `remove_file` | 删除支持文件（永远不删 `SKILL.md`） |
+| `delete` | 删除技能；可选 `absorbed_into`（`""`/省略 = 显式清除，或填一个已存在的 umbrella 技能）；后台复盘走可恢复归档 |
+| `edit` | 全文重写的旧版别名（扁平字段，兼容但不推荐） |
+
+所有操作都是原子的：任何一步失败，回滚所有被改动的技能目录和 usage sidecar。
+
+## 守卫（guard）
+
+- 技能名：小写连字符，最长 64 字符；frontmatter `name` 必须和目录名一致；可选 category 是校验过的小写路径。
+- Frontmatter：YAML 子集（映射、序列、引号/裸标量、行内列表/映射、literal/folded 块标量）；`description` 单行，最长 500 字符（DSH catalog 截断宽度；Hermes 是 1024）。
+- `SKILL.md` 硬上限 100,000 字符、1 MiB 字节；支持文件最大 1 MiB；正文非空；超预算的旧 description 不改动仍可编辑。
+- 路径限定：只允许 `SKILL.md` 和四个支持目录；`..`、绝对路径、反斜杠、symlink 一律拒绝。
+- 新增行内容扫描：私钥、云/API token、类凭据赋值、个人 home 绝对路径。
+- 原子写（同目录临时文件 + rename），每个技能一把锁。
+- 已有技能绝不迁移或重写；守卫只检查工具新增/改动的行。
+- Curator 守卫：`locked` 阻止 edit/patch/write_file/remove_file/delete（create 豁免）；`.usage.json` 损坏时锁检查 fail closed。`pinned`/essential 禁止删除但允许编辑。后台复盘只能删除/归档 curator 管理的（`created_by: "agent"`）技能且必须带 `absorbed_into=<umbrella>`；非 curator 管理、pinned、locked 的目标一律拒绝。
+- 后台复盘：只允许 `skill`、`skill_manage`、`read`、`grep`、`glob`；已存在的目标写入前必须在复盘轮内先读（SKILL.md 用 `skill(name)`，支持文件用 `read(file_path=...)`）；非白名单调用在派发时被拒，但完整工具 schema 保留以保缓存一致。
+- 自动复盘：`skill_manage` 调用会重置步数计数；正常结束且超过间隔的轮次最多触发一个带压缩快照的复盘子会话；被中止的轮次不触发。
+
+## Curator CLI
+
+```bash
+node bin/dsh-skills.mjs list
+node bin/dsh-skills.mjs show <skill>
+node bin/dsh-skills.mjs lock <skill> | unlock <skill>
+node bin/dsh-skills.mjs pin <skill> | unpin <skill>
+node bin/dsh-skills.mjs archive <skill> [reason]
+node bin/dsh-skills.mjs restore <skill>
+node bin/dsh-skills.mjs archive-list
+```
+
+`DSH_SKILLS_DIR` 可覆盖技能根目录。
+
+## 可见性
+
+DSH 监视技能根目录（chokidar，深度 1）。新建、替换、删除 `SKILL.md` 都会使 catalog 失效，后续步骤立即看到变化，无需重启；新会话必定看到。
+
+## 配置
+
+在 profile 的 `cordis.patch.yml` 插件行上设置：
+
+```yaml
+- id: dsh-self-improving-skills
+  config:
+    dir: ~/.dsh/skills
+    maxSkillChars: 100000
+    maxDescription: 500
+    maxFileBytes: 1048576
+    guidance: true
+    nudgeInterval: 10  # 0 关闭后台复盘
+    enforce: true
+    curator: true
+    essentialSkills: []
+```
+
+## 测试
+
+```bash
+npm test
+```
+
+## 许可证
 
 MIT

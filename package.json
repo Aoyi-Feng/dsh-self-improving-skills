@@ -50,5 +50,13 @@
     "hermes"
   ],
   "license": "MIT",
-  "author": "LeoFeng"
+  "author": "LeoFeng",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aoyi-Feng/dsh-self-improving-skills"
+  },
+  "homepage": "https://github.com/Aoyi-Feng/dsh-self-improving-skills#readme",
+  "bugs": {
+    "url": "https://github.com/Aoyi-Feng/dsh-self-improving-skills/issues"
+  }
 }
