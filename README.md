@@ -2,7 +2,13 @@
 
 English | [中文](#中文)
 
-Incremental Hermes-parity self-improving skills for DeepSeek Harness. It leaves DSH's skill discovery, catalog injection, and `skill` loader untouched and adds:
+## What it's for
+
+An agent that finishes a task and forgets it pays the same tuition twice. This plugin gives DeepSeek Harness procedural memory the agent maintains itself: while working, it records the procedure it worked out, the pitfall it hit, and the correction the user gave — as a skill file in the standard `~/.dsh/skills/` library, written so it loads only when a later task needs it. Every 10 tool-calling steps, a background review re-reads the finished conversation and distils anything worth keeping into the skills it belongs to, so knowledge accumulates across sessions without the user having to ask. DSH's own skill discovery, catalog, and loader are untouched: this only adds the writing half — a guarded `skill_manage` tool, a prompt section that tells the model to use it, and the review loop behind it.
+
+## What it adds
+
+It leaves DSH's skill discovery, catalog injection, and `skill` loader untouched and adds:
 
 - **`skill_manage`** — a tool that creates and edits skills in the existing `~/.dsh/skills/` library. Advertised call shape is an atomic `operations` array (`create`, `patch` targeted/full rewrite, `write_file`, `remove_file`, `delete`; up to 20 ops; delete sole op). Legacy flat `action`/`name` fields are also accepted for compatibility.
 - **Hermes fuzzy patch** — the full 10-strategy chain: exact → line-trimmed → whitespace-normalized → indentation-flexible → escape-normalized → trimmed-boundary → unicode-normalized → whitespace-collapsed → block-anchor → context-aware, with already-applied detection and closest-line hints.
@@ -99,7 +105,11 @@ MIT
 
 ## 中文
 
-DeepSeek Harness 的增量式「自我改进技能」插件，行为对齐 Hermes。它不改动 DSH 的技能目录扫描、catalog 注入和 `skill` 加载工具，只新增：
+## 它是做什么的
+
+干完活就忘的 agent，同样的学费要交两遍。这个插件给 DeepSeek Harness 一份由 agent 自己维护的程序性记忆：干活时把想通的流程、踩过的坑、用户的纠正，记成标准 `~/.dsh/skills/` 技能库里的技能文件，写成「后续任务用得上时才加载」的样子。每 10 个工具调用步，一次后台复盘会重读已完成的对话，把值得留的东西蒸馏进对应的技能里——知识跨会话累积，不需要用户开口。DSH 自己的技能发现、catalog 和加载工具一律不动：这里只补「写」的一半——一个带守卫的 `skill_manage` 工具、一段告诉模型该用它的提示词，以及背后的复盘循环。
+
+## 新增内容
 
 - **`skill_manage` 工具** — 在现有 `~/.dsh/skills/` 技能库里创建和编辑技能。推荐调用形式是原子 `operations` 数组（`create`、`patch` 定点替换/全文重写、`write_file`、`remove_file`、`delete`；最多 20 个操作；delete 必须单独一个操作）。为兼容旧版，也接受扁平的 `action`/`name` 字段。
 - **Hermes 模糊补丁** — 完整 10 级匹配链：精确 → 去行首尾空格 → 空白归一 → 缩进容错 → 转义归一 → 边界裁剪 → Unicode 归一 → 空白折叠 → 块锚定 → 上下文感知，带「已应用」检测和最近行提示。
