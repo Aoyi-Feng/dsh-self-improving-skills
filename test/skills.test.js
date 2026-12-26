@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SkillStore, SkillError, parseYamlSubset, validateSkillContent } from '../src/skills.js';
 import { apply, guidanceText, SECTION_NAME, SECTION_ORDER } from '../src/index.js';
+import { loadUserConfigFile, mergeConfig } from '../src/config-file.js';
 import { SkillReviewEnforcer, createReviewMessage, reviewPrompt } from '../src/enforce.js';
 import {
   SkillReviewHarness,
@@ -207,7 +208,7 @@ test('apply registers skill_manage and injects the fixed guidance section', asyn
     on(event, fn) { listeners[event] = fn; },
     logger: { warn() {} },
   };
-  await apply(ctx, { dir: root, home: '/home/tester', historyPath: join(root, '.history.jsonl') }, { defineTool: (tool) => tool });
+  await apply(ctx, { dir: root, home: '/home/tester', historyPath: join(root, '.history.jsonl') }, { defineTool: (tool) => tool, configFile: join(root, 'no-config.json') });
   assert.equal(tools.length, 1);
   assert.equal(tools[0].name, 'skill_manage');
   assert.ok(tools[0].parameters.operations);
@@ -234,7 +235,7 @@ test('tool execute creates a skill and rejects bad input with a guard error', as
     on() {},
     logger: { warn() {} },
   };
-  await apply(ctx, { dir: root, home: '/home/tester', guidance: false, historyPath: join(root, '.history.jsonl') }, { defineTool: (tool) => tool });
+  await apply(ctx, { dir: root, home: '/home/tester', guidance: false, historyPath: join(root, '.history.jsonl') }, { defineTool: (tool) => tool, configFile: join(root, 'no-config.json') });
   const tool = tools[0];
   const ok = await tool.execute({ action: 'create', name: 'demo-skill', content: SKILL() });
   assert.match(ok.text, /Created SKILL\.md in skill "demo-skill"/);
@@ -266,7 +267,7 @@ test('history records session-attributed changes and serves them over the route'
     },
     logger: { warn() {} },
   };
-  await apply(ctx, { dir: root, home: dir, guidance: false, historyPath }, { defineTool: (tool) => tool });
+  await apply(ctx, { dir: root, home: dir, guidance: false, historyPath }, { defineTool: (tool) => tool, configFile: join(root, 'no-config.json') });
 
   assert.ok(route, 'history route registered');
   assert.equal(route.path, HISTORY_ROUTE);
@@ -379,7 +380,7 @@ test('apply wires the background review child at completed turn end', async () =
   await apply(
     ctx,
     { dir: root, home: '/home/tester', historyPath: join(root, '.history.jsonl'), nudgeInterval: 2 },
-    { defineTool: (tool) => tool },
+    { defineTool: (tool) => tool, configFile: join(root, 'no-config.json') },
   );
   assert.ok(Array.isArray(listeners['session/event']) && listeners['session/event'].length >= 1);
   assert.equal(listeners['agent/turn-stopping'], undefined);
@@ -684,7 +685,7 @@ test('background review forks when available and skips without a fork provider',
   await apply(
     ctx,
     { dir: join(root, 'skills'), home: root, historyPath: join(root, '.history.jsonl'), nudgeInterval: 1 },
-    { defineTool: (tool) => tool },
+    { defineTool: (tool) => tool, configFile: join(root, 'no-config.json') },
   );
   const session = { id: 'session-parent-fork', header: {} };
   const agent = { session, ctx: { inject() {} }, header: {} };
@@ -697,4 +698,68 @@ test('background review forks when available and skips without a fork provider',
   assert.equal(activations[0].provider, 'fork');
   assert.match(activations[0].prompt[0].text, /^Review the conversation above/);
   await new Promise((resolve) => setImmediate(resolve));
+});
+
+test('user config file loads, validates, and merges over the cordis row', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'skill-config-'));
+  const path = join(dir, 'config.json');
+
+  // Missing file: defaults, no warnings.
+  let r = await loadUserConfigFile(path);
+  assert.deepEqual(r.config, {});
+  assert.deepEqual(r.warnings, []);
+
+  // Malformed JSON: warning, empty config.
+  await writeFile(path, '{ not json');
+  r = await loadUserConfigFile(path);
+  assert.deepEqual(r.config, {});
+  assert.match(r.warnings[0], /invalid JSON/);
+
+  // Non-object: warning.
+  await writeFile(path, '[]');
+  r = await loadUserConfigFile(path);
+  assert.match(r.warnings[0], /expected a JSON object/);
+
+  // Valid file: typed keys kept, unknown and wrongly typed dropped, _ keys ignored.
+  await writeFile(path, JSON.stringify({
+    _help: { note: 'docs' },
+    nudgeInterval: 3,
+    guidance: false,
+    maxSkillChars: 5000,
+    essentialSkills: ['a', 'b'],
+    unknownKey: 1,
+    maxDescription: 'not-a-number',
+  }));
+  r = await loadUserConfigFile(path);
+  assert.deepEqual(r.config, { nudgeInterval: 3, guidance: false, maxSkillChars: 5000, essentialSkills: ['a', 'b'] });
+  assert.equal(r.warnings.length, 2);
+  assert.match(r.warnings.join('|'), /unknown config key "unknownKey"/);
+  assert.match(r.warnings.join('|'), /"maxDescription".*expected posInt/);
+
+  // Merge precedence: the file wins per key over the cordis row.
+  assert.deepEqual(mergeConfig({ dir: '/row', nudgeInterval: 10 }, { nudgeInterval: 3 }), { dir: '/row', nudgeInterval: 3 });
+});
+
+test('apply merges the user config file over the cordis row and expands ~ paths', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'skill-cfg-apply-'));
+  const configFile = join(dir, 'config.json');
+  await writeFile(configFile, JSON.stringify({ dir: '~/skills-from-file', guidance: false }));
+  const tools = [];
+  const sections = [];
+  const agent = {
+    session: { header: {} },
+    ctx: { inject(ids, cb) { cb({ systemPrompt: { section(s) { sections.push(s); } } }); return { dispose() {} }; } },
+  };
+  const ctx = {
+    tools: { register(tool) { tools.push(tool); return () => {}; } },
+    inject(ids, cb) { if (ids.includes('agents')) cb({ agents: { list: () => [agent] } }); },
+    on() {},
+    logger: { warn() {} },
+  };
+  // The cordis row sets dir too; the file must win, and ~ expands against home.
+  await apply(ctx, { dir: join(dir, 'row-skills'), home: dir, historyPath: join(dir, 'h.jsonl') }, { defineTool: (tool) => tool, configFile });
+  assert.equal(tools.length, 1);
+  assert.equal(sections.length, 0, 'guidance:false from the config file must suppress the section');
+  const res = await tools[0].execute({ action: 'create', name: 'demo-skill', content: SKILL() });
+  assert.ok(res.text.includes(join(dir, 'skills-from-file', 'demo-skill')), res.text);
 });

@@ -75,21 +75,25 @@ DSH watches the skills root (chokidar, depth 1). Creating, replacing, or deletin
 
 ## Config
 
-Set on the plugin row in the profile's `cordis.patch.yml`:
+Preferences live in a dedicated user file — edit it directly, no YAML needed:
 
-```yaml
-- id: dsh-self-improving-skills
-  config:
-    dir: ~/.dsh/skills
-    maxSkillChars: 100000
-    maxDescription: 500
-    maxFileBytes: 1048576
-    guidance: true
-    nudgeInterval: 10  # 0 disables the background review
-    enforce: true
-    curator: true
-    essentialSkills: []
+**`~/.dsh/self-improving-skills/config.json`**
+
+```json
+{
+  "dir": "~/.dsh/skills",
+  "maxSkillChars": 100000,
+  "maxDescription": 500,
+  "maxFileBytes": 1048576,
+  "nudgeInterval": 10,
+  "enforce": true,
+  "guidance": true,
+  "curator": true,
+  "essentialSkills": []
+}
 ```
+
+Precedence, per key: built-in defaults < the plugin's row in the profile's `cordis.patch.yml` < this file. Path values accept `~` (`dir`, `home`, `historyPath`, `archiveDir`). Keys starting with `_` are documentation and ignored; unknown or wrongly typed keys are logged and ignored; a missing or malformed file never blocks the plugin — defaults apply. Changes take effect after restarting or reloading the DSH profile. The curator CLI separately honors `DSH_SKILLS_DIR` for the skills root.
 
 ## Tests
 
@@ -183,21 +187,25 @@ DSH 监视技能根目录（chokidar，深度 1）。新建、替换、删除 `S
 
 ## 配置
 
-在 profile 的 `cordis.patch.yml` 插件行上设置：
+偏好设置放在专门的用户文件里——直接改它就行，不用碰 YAML：
 
-```yaml
-- id: dsh-self-improving-skills
-  config:
-    dir: ~/.dsh/skills
-    maxSkillChars: 100000
-    maxDescription: 500
-    maxFileBytes: 1048576
-    guidance: true
-    nudgeInterval: 10  # 0 关闭后台复盘
-    enforce: true
-    curator: true
-    essentialSkills: []
+**`~/.dsh/self-improving-skills/config.json`**
+
+```json
+{
+  "dir": "~/.dsh/skills",
+  "maxSkillChars": 100000,
+  "maxDescription": 500,
+  "maxFileBytes": 1048576,
+  "nudgeInterval": 10,
+  "enforce": true,
+  "guidance": true,
+  "curator": true,
+  "essentialSkills": []
+}
 ```
+
+逐键优先级：内置默认 < profile `cordis.patch.yml` 里本插件的行 < 本文件。路径值支持 `~`（`dir`、`home`、`historyPath`、`archiveDir`）。以 `_` 开头的键是说明文字、会被忽略；未知或类型错误的键记日志后忽略；文件缺失或 JSON 损坏不会挡住插件加载——走默认值。改完要重启或重载 DSH profile 才生效。curator CLI 另认环境变量 `DSH_SKILLS_DIR` 指定技能根目录。
 
 ## 测试
 

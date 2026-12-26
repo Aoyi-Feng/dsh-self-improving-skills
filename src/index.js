@@ -5,7 +5,11 @@
 // to record what it learns. Existing dsh skill discovery, the catalog and the
 // `skill` tool are untouched; new files are picked up by dsh's own watcher.
 //
-// Config (all optional, set on this plugin's row in cordis.patch.yml):
+// Config (all optional). Two sources, merged per key — the user config file
+// wins over the cordis row, which wins over the built-in defaults:
+//   1. ~/.dsh/self-improving-skills/config.json  (dedicated user file; missing
+//      or malformed is fine — defaults apply, a warning is logged)
+//   2. this plugin's row in the profile's cordis.patch.yml
 //   dir             skills root (default ~/.dsh/skills)
 //   maxSkillChars   SKILL.md character limit (default 100000, hard rule)
 //   maxDescription  description character limit (default 500)
@@ -26,6 +30,7 @@ import { createHistoryRoute } from './history-route.js';
 import { SkillReviewEnforcer, DEFAULT_NUDGE_INTERVAL } from './enforce.js';
 import { SkillReviewHarness } from './review.js';
 import { SkillCurator } from './curator.js';
+import { configFilePath, loadUserConfigFile, mergeConfig } from './config-file.js';
 
 export const name = 'dsh-self-improving-skills';
 
@@ -60,12 +65,26 @@ export function guidanceText({ root, standardsPath = STANDARDS_PATH, interval = 
 /**
  * @param {object} ctx host plugin context
  * @param {object} [config]
- * @param {object} [deps] test hooks: defineTool, loadDefineTool
+ * @param {object} [deps] test hooks: defineTool, loadDefineTool, configFile
  */
 export async function apply(ctx, config = {}, deps = {}) {
-  const home = config.home || homedir();
-  const root = config.dir || join(home, '.dsh', 'skills');
-  const historyPath = config.historyPath || join(home, '.dsh', 'self-improving-skills', 'history.jsonl');
+  // Dedicated user config file (~/.dsh/self-improving-skills/config.json)
+  // overrides the cordis row per key; a missing/invalid file never blocks load.
+  // deps.configFile overrides the path (tests).
+  const { config: fileConfig, warnings } = await loadUserConfigFile(deps.configFile ?? configFilePath());
+  for (const warning of warnings) ctx.logger?.warn?.(`[${name}] ${warning}`);
+  config = mergeConfig(config, fileConfig);
+  // Path-valued keys accept `~` / `~/...` and expand against the resolved home.
+  const systemHome = homedir();
+  const expandHome = (value, fallback, base) => {
+    if (typeof value !== 'string' || value.length === 0) return fallback;
+    if (value === '~') return base;
+    if (value.startsWith('~/')) return join(base, value.slice(2));
+    return value;
+  };
+  const home = expandHome(config.home, systemHome, systemHome);
+  const root = expandHome(config.dir, join(home, '.dsh', 'skills'), home);
+  const historyPath = expandHome(config.historyPath, join(home, '.dsh', 'self-improving-skills', 'history.jsonl'), home);
   const limits = {
     maxSkillChars: config.maxSkillChars ?? 100_000,
     maxDescription: config.maxDescription ?? 500,
@@ -73,7 +92,7 @@ export async function apply(ctx, config = {}, deps = {}) {
   };
   const curator = config.curator === false ? null : new SkillCurator({
     root,
-    archiveDir: config.archiveDir || join(root, '.archive'),
+    archiveDir: expandHome(config.archiveDir, join(root, '.archive'), home),
     essentialSkills: config.essentialSkills || [],
     logger: ctx.logger,
   });
